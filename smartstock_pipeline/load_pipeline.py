@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 import uuid
@@ -25,6 +26,18 @@ class LoadError(ValueError):
     """Raised when a handover is invalid or a warehouse load cannot be accepted."""
 
 
+def _parse_aware_timestamp(value: Any, field: str) -> datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise LoadError(f"Manifest {field} must be a timezone-aware ISO-8601 timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise LoadError(f"Manifest {field} must be a timezone-aware ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise LoadError(f"Manifest {field} must be a timezone-aware ISO-8601 timestamp")
+    return parsed.astimezone(timezone.utc)
+
+
 @dataclass(frozen=True)
 class Dataset:
     name: str
@@ -36,12 +49,12 @@ class Dataset:
 
 DATASETS: tuple[Dataset, ...] = (
     Dataset("dim_product", ("product_id", "product_name", "category", "unit_price", "reorder_level", "product_status", "updated_at"), "product_id INTEGER, product_name TEXT, category TEXT, unit_price NUMERIC(12,2), reorder_level INTEGER, product_status TEXT, updated_at TIMESTAMP", ("product_id",)),
-    Dataset("dim_order", ("order_id", "customer_id", "order_date", "order_status", "reported_total_amount"), "order_id INTEGER, customer_id INTEGER, order_date DATE, order_status TEXT, reported_total_amount NUMERIC(12,2)", ("order_id",)),
-    Dataset("fact_order_item", ("order_item_id", "order_id", "product_id", "order_date", "order_status", "quantity", "unit_price", "line_amount"), "order_item_id INTEGER, order_id INTEGER, product_id INTEGER, order_date DATE, order_status TEXT, quantity INTEGER, unit_price NUMERIC(12,2), line_amount NUMERIC(12,2)", ("order_item_id",), (("order_id", "dim_order", "order_id"), ("product_id", "dim_product", "product_id"))),
+    Dataset("dim_order", ("order_id", "customer_id", "order_date", "order_status", "reported_total_amount"), "order_id INTEGER, customer_id INTEGER, order_date DATE, order_status TEXT, reported_total_amount NUMERIC", ("order_id",)),
+    Dataset("fact_order_item", ("order_item_id", "order_id", "product_id", "order_date", "order_status", "quantity", "unit_price", "line_amount"), "order_item_id INTEGER, order_id INTEGER, product_id INTEGER, order_date DATE, order_status TEXT, quantity NUMERIC, unit_price NUMERIC(12,2), line_amount NUMERIC(12,2)", ("order_item_id",), (("order_id", "dim_order", "order_id"), ("product_id", "dim_product", "product_id"))),
     Dataset("fact_inventory_snapshot", ("inventory_id", "product_id", "quantity_on_hand", "reorder_level", "last_updated", "stock_level"), "inventory_id INTEGER, product_id INTEGER, quantity_on_hand INTEGER, reorder_level INTEGER, last_updated TIMESTAMP, stock_level TEXT", ("inventory_id",), (("product_id", "dim_product", "product_id"),)),
     Dataset("fact_stock_movement", ("movement_id", "product_id", "movement_date", "movement_month", "movement_year", "movement_direction", "quantity", "reference_id"), "movement_id INTEGER, product_id INTEGER, movement_date TIMESTAMP, movement_month CHAR(7), movement_year INTEGER, movement_direction TEXT, quantity INTEGER, reference_id INTEGER", ("movement_id",), (("product_id", "dim_product", "product_id"),)),
-    Dataset("agg_monthly_product_demand", ("order_month", "product_id", "quantity_sold", "movement_class"), "order_month CHAR(7), product_id INTEGER, quantity_sold INTEGER, movement_class TEXT", ("order_month", "product_id"), (("product_id", "dim_product", "product_id"),)),
-    Dataset("agg_monthly_order_sales", ("order_month", "order_count", "sales_amount"), "order_month CHAR(7), order_count INTEGER, sales_amount NUMERIC(12,2)", ("order_month",)),
+    Dataset("agg_monthly_product_demand", ("order_month", "product_id", "quantity_sold", "movement_class"), "order_month CHAR(7), product_id INTEGER, quantity_sold NUMERIC, movement_class TEXT", ("order_month", "product_id"), (("product_id", "dim_product", "product_id"),)),
+    Dataset("agg_monthly_order_sales", ("order_month", "order_count", "sales_amount"), "order_month CHAR(7), order_count INTEGER, sales_amount NUMERIC", ("order_month",)),
     Dataset("agg_monthly_product_movement", ("movement_month", "product_id", "quantity_in", "quantity_out"), "movement_month CHAR(7), product_id INTEGER, quantity_in INTEGER, quantity_out INTEGER", ("movement_month", "product_id"), (("product_id", "dim_product", "product_id"),)),
     Dataset("agg_annual_stock_in", ("movement_year", "product_id", "quantity_in"), "movement_year INTEGER, product_id INTEGER, quantity_in INTEGER", ("movement_year", "product_id"), (("product_id", "dim_product", "product_id"),)),
 )
@@ -99,6 +112,8 @@ def validate_handover(input_dir: Path) -> tuple[dict[str, Any], dict[str, Path],
         raise LoadError("Manifest must declare non-empty run_id and batch_id")
     if manifest.get("status") != "SUCCESS" or manifest.get("snapshot_type") != "FULL_CUMULATIVE":
         raise LoadError("Only SUCCESS FULL_CUMULATIVE transformation manifests may be loaded")
+    _parse_aware_timestamp(manifest.get("source_snapshot_created_at"), "source_snapshot_created_at")
+    _parse_aware_timestamp(manifest.get("created_at"), "created_at")
     if acceptance.get("decision") != "APPROVED" or acceptance.get("run_id") != run_id or acceptance.get("batch_id") != batch_id:
         raise LoadError("Transformation acceptance must be APPROVED and match manifest run_id and batch_id")
     files = manifest.get("datasets")
@@ -185,6 +200,8 @@ def _assert_target_schema(cursor: psycopg.Cursor[Any]) -> None:
                 valid = info[0] == "timestamp without time zone"
             elif definition == "TIMESTAMPTZ":
                 valid = info[0] == "timestamp with time zone"
+            elif definition == "NUMERIC":
+                valid = info[0] == "numeric" and info[2:4] == (None, None)
             elif definition.startswith("NUMERIC("):
                 valid = (info[0] == "numeric" and info[2:4] == (12, 2))
             elif definition.startswith("CHAR("):
@@ -203,6 +220,45 @@ def _assert_audit_schema(cursor: psycopg.Cursor[Any]) -> None:
     missing = sorted(set(AUDIT_TABLES) - {row[0] for row in rows})
     if missing:
         raise LoadError("Pipeline audit tables are missing; apply db/warehouse_schema.sql")
+    expected_columns = {
+        "load_runs": {"code_version"},
+        "load_table_log": {"records_rejected", "records_unprocessed", "records_rolled_back"},
+        "committed_batches": {"source_snapshot_created_at", "transformation_created_at"},
+    }
+    for table_name, required in expected_columns.items():
+        present = {row[0] for row in cursor.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_schema = 'pipeline_audit' AND table_name = %s", (table_name,)
+        ).fetchall()}
+        if not required <= present:
+            raise LoadError("Pipeline audit schema is outdated; apply db/warehouse_schema.sql")
+
+
+def _validate_snapshot_order(cursor: psycopg.Cursor[Any], manifest: dict[str, Any]) -> str:
+    incoming = (
+        _parse_aware_timestamp(manifest["source_snapshot_created_at"], "source_snapshot_created_at"),
+        _parse_aware_timestamp(manifest["created_at"], "created_at"),
+    )
+    latest = cursor.execute(
+        """SELECT source_snapshot_created_at, transformation_created_at
+           FROM pipeline_audit.committed_batches
+           ORDER BY committed_at DESC, batch_id DESC
+           LIMIT 1 FOR UPDATE"""
+    ).fetchone()
+    if latest is None:
+        return "first committed cumulative snapshot"
+    if latest[0] is None or latest[1] is None:
+        raise LoadError(
+            "Out-of-order batch: latest committed snapshot has no timestamp watermark; "
+            "refusing to replace warehouse state"
+        )
+    previous = (latest[0].astimezone(timezone.utc), latest[1].astimezone(timezone.utc))
+    if incoming[0] <= previous[0] or incoming[1] <= previous[1]:
+        raise LoadError(
+            "Out-of-order batch: source snapshot and transformation timestamps do not "
+            "advance the latest committed watermark"
+        )
+    return "source snapshot and transformation timestamps advance latest committed watermark"
 
 
 def _audit_table_counts(cursor: psycopg.Cursor[Any], run_id: str, counts: dict[str, int], *, status: str) -> None:
@@ -210,10 +266,136 @@ def _audit_table_counts(cursor: psycopg.Cursor[Any], run_id: str, counts: dict[s
         cursor.execute(
             """INSERT INTO pipeline_audit.load_table_log
                (load_run_id, table_name, records_received, records_loaded,
+                records_rejected, records_unprocessed, records_rolled_back,
                 records_inserted, records_updated, records_deleted, status)
-               VALUES (%s, %s, %s, 0, 0, 0, 0, %s)""",
-            (run_id, name, count, status),
+               VALUES (%s, %s, %s, 0, 0, %s, 0, 0, 0, 0, %s)""",
+            (run_id, name, count, count, status),
         )
+
+
+def _code_version() -> str:
+    """Return an explicit release identifier or the repository revision."""
+    configured = os.environ.get("SMARTSTOCK_PIPELINE_CODE_VERSION", "").strip()
+    if configured:
+        return configured[:200]
+    repository = Path(__file__).resolve().parents[1]
+    try:
+        revision = subprocess.run(
+            ["git", "-C", str(repository), "rev-parse", "--verify", "HEAD"],
+            check=True, capture_output=True, text=True, timeout=2,
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "-C", str(repository), "status", "--porcelain"],
+            check=True, capture_output=True, text=True, timeout=2,
+        ).stdout.strip()
+        return revision + ("-dirty" if dirty else "")
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+
+
+def _postload_checks(cursor: psycopg.Cursor[Any], counts: dict[str, int]) -> list[dict[str, Any]]:
+    """Run critical warehouse checks inside the uncommitted load transaction."""
+    checks: list[dict[str, Any]] = []
+
+    def scalar(query: Any) -> Any:
+        row = cursor.execute(query).fetchone()
+        if row is None:
+            raise LoadError("Post-load validation query returned no result")
+        return row[0]
+
+    def record(check_id: str, passed: bool, **details: Any) -> None:
+        checks.append({
+            "check_id": check_id, "severity": "CRITICAL",
+            "result": "PASS" if passed else "FAIL", **details,
+        })
+
+    reconciliation: dict[str, dict[str, int]] = {}
+    for dataset in DATASETS:
+        actual = scalar(sql.SQL("SELECT COUNT(*) FROM warehouse.{}").format(sql.Identifier(dataset.name)))
+        reconciliation[dataset.name] = {
+            "records_received": counts[dataset.name], "records_loaded": actual,
+            "records_rejected": 0, "records_unprocessed": 0, "records_rolled_back": 0,
+        }
+    record("L-POST-01", all(
+        row["records_received"] == row["records_loaded"] + row["records_rejected"]
+        and row["records_unprocessed"] == 0 and row["records_rolled_back"] == 0
+        for row in reconciliation.values()
+    ), table_reconciliation=reconciliation)
+
+    duplicate_counts: dict[str, int] = {}
+    null_key_counts: dict[str, int] = {}
+    for dataset in DATASETS:
+        keys = sql.SQL(", ").join(sql.Identifier(key) for key in dataset.primary_key)
+        duplicate_counts[dataset.name] = scalar(sql.SQL(
+            "SELECT COUNT(*) FROM (SELECT {} FROM warehouse.{} GROUP BY {} HAVING COUNT(*) > 1) d"
+        ).format(keys, sql.Identifier(dataset.name), keys))
+        predicate = sql.SQL(" OR ").join(sql.SQL("{} IS NULL").format(sql.Identifier(key)) for key in dataset.primary_key)
+        null_key_counts[dataset.name] = scalar(sql.SQL(
+            "SELECT COUNT(*) FROM warehouse.{} WHERE {}"
+        ).format(sql.Identifier(dataset.name), predicate))
+    record("L-POST-02", all(value == 0 for value in duplicate_counts.values())
+           and all(value == 0 for value in null_key_counts.values()),
+           duplicate_primary_key_rows=duplicate_counts, null_primary_key_rows=null_key_counts)
+
+    orphan_counts: dict[str, int] = {}
+    for dataset in DATASETS:
+        for child_column, parent_table, parent_column in dataset.foreign_keys:
+            key = f"{dataset.name}.{child_column}->{parent_table}.{parent_column}"
+            orphan_counts[key] = scalar(sql.SQL(
+                "SELECT COUNT(*) FROM warehouse.{} child LEFT JOIN warehouse.{} parent "
+                "ON child.{} = parent.{} WHERE child.{} IS NOT NULL AND parent.{} IS NULL"
+            ).format(sql.Identifier(dataset.name), sql.Identifier(parent_table),
+                     sql.Identifier(child_column), sql.Identifier(parent_column),
+                     sql.Identifier(child_column), sql.Identifier(parent_column)))
+    record("L-POST-03", all(value == 0 for value in orphan_counts.values()), foreign_key_orphans=orphan_counts)
+
+    null_counts: dict[str, int] = {}
+    for table_name, columns in REQUIRED_COLUMNS.items():
+        predicate = sql.SQL(" OR ").join(sql.SQL("{} IS NULL").format(sql.Identifier(column)) for column in columns)
+        null_counts[table_name] = scalar(sql.SQL(
+            "SELECT COUNT(*) FROM warehouse.{} WHERE {}"
+        ).format(sql.Identifier(table_name), predicate))
+    record("L-POST-04", all(value == 0 for value in null_counts.values()), required_value_null_rows=null_counts)
+
+    amount_columns = {
+        "dim_order": ("reported_total_amount",),
+        "fact_order_item": ("line_amount",),
+        "agg_monthly_order_sales": ("sales_amount",),
+    }
+    amount_totals: dict[str, dict[str, str]] = {}
+    amount_match = True
+    for table_name, columns in amount_columns.items():
+        for column in columns:
+            stage_total = scalar(sql.SQL("SELECT COALESCE(SUM({}), 0) FROM {}").format(
+                sql.Identifier(column), sql.Identifier("stage_" + table_name)))
+            target_total = scalar(sql.SQL("SELECT COALESCE(SUM({}), 0) FROM warehouse.{}").format(
+                sql.Identifier(column), sql.Identifier(table_name)))
+            key = f"{table_name}.{column}"
+            amount_totals[key] = {"staged": str(stage_total), "loaded": str(target_total)}
+            amount_match = amount_match and stage_total == target_total
+    record("L-POST-05", amount_match, amount_totals=amount_totals)
+
+    quantity_columns = {
+        "fact_order_item": ("quantity",),
+        "fact_inventory_snapshot": ("quantity_on_hand",),
+        "fact_stock_movement": ("quantity",),
+        "agg_monthly_product_demand": ("quantity_sold",),
+        "agg_monthly_product_movement": ("quantity_in", "quantity_out"),
+        "agg_annual_stock_in": ("quantity_in",),
+    }
+    quantity_totals: dict[str, dict[str, str]] = {}
+    quantity_match = True
+    for table_name, columns in quantity_columns.items():
+        for column in columns:
+            stage_total = scalar(sql.SQL("SELECT COALESCE(SUM({}), 0) FROM {}").format(
+                sql.Identifier(column), sql.Identifier("stage_" + table_name)))
+            target_total = scalar(sql.SQL("SELECT COALESCE(SUM({}), 0) FROM warehouse.{}").format(
+                sql.Identifier(column), sql.Identifier(table_name)))
+            key = f"{table_name}.{column}"
+            quantity_totals[key] = {"staged": str(stage_total), "loaded": str(target_total)}
+            quantity_match = quantity_match and stage_total == target_total
+    record("L-POST-06", quantity_match, quantity_totals=quantity_totals)
+    return checks
 
 
 def _assert_permissions(cursor: psycopg.Cursor[Any]) -> None:
@@ -457,6 +639,7 @@ def _validate_rows(cursor: psycopg.Cursor[Any], run_id: str) -> list[dict[str, A
 def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = None) -> dict[str, Any]:
     manifest, paths, counts, manifest_digest = validate_handover(input_dir)
     run_id = "LOAD-" + str(uuid.uuid4())
+    code_version = _code_version()
     batch_id = manifest["batch_id"]
     transformation_run_id = manifest["run_id"]
     started_at = datetime.now(timezone.utc)
@@ -464,6 +647,7 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
     connection = connect(config)
     run_registered = False
     report: list[dict[str, Any]] = []
+    rows_written: dict[str, int] = {}
     try:
         # Persist STARTED independently so the load transaction can roll back
         # without losing the final failure record.
@@ -473,8 +657,9 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
                 cursor.execute(
                     """INSERT INTO pipeline_audit.load_runs
                        (load_run_id, batch_id, transformation_run_id, manifest_sha256,
-                        status, started_at) VALUES (%s, %s, %s, %s, 'STARTED', %s)""",
-                    (run_id, batch_id, transformation_run_id, manifest_digest, started_at),
+                        code_version, status, started_at)
+                       VALUES (%s, %s, %s, %s, %s, 'STARTED', %s)""",
+                    (run_id, batch_id, transformation_run_id, manifest_digest, code_version, started_at),
                 )
         run_registered = True
 
@@ -502,13 +687,22 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
                     )
                     _audit_table_counts(cursor, run_id, counts, status="SKIPPED_DUPLICATE")
                 else:
+                    try:
+                        snapshot_order_detail = _validate_snapshot_order(cursor, manifest)
+                    except LoadError:
+                        report.append({
+                            "check_id": "L-PRE-08",
+                            "result": "FAIL",
+                            "detail": "snapshot order did not advance the committed watermark",
+                        })
+                        raise
                     report.extend([
                         {"check_id": "L-PRE-01", "result": "PASS", "detail": "database connection established"},
                         {"check_id": "L-PRE-02", "result": "PASS", "detail": "required warehouse and audit permissions verified"},
                         {"check_id": "L-PRE-03", "result": "PASS", "detail": "warehouse columns and incoming file contracts verified"},
                         {"check_id": "L-PRE-05", "result": "PASS", "detail": "all nine checksummed cumulative datasets verified"},
                         {"check_id": "L-PRE-06", "result": "PASS", "detail": "manifest counts match CSV rows"},
-                        {"check_id": "L-PRE-08", "result": "PASS", "detail": "batch not previously committed"},
+                        {"check_id": "L-PRE-08", "result": "PASS", "detail": snapshot_order_detail},
                     ])
                     for dataset in DATASETS:
                         stage_name = "stage_" + dataset.name
@@ -572,9 +766,13 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
                                 sql.Identifier(dataset.name), target_cols, select_cols, sql.Identifier("stage_" + dataset.name)
                             ), (batch_id,),
                         )
+                        rows_written[dataset.name] = counts[dataset.name]
                         actual = cursor.execute(sql.SQL("SELECT COUNT(*) FROM warehouse.{}").format(
                             sql.Identifier(dataset.name))).fetchone()[0]
                         if actual != counts[dataset.name]:
+                            report.append({"check_id": "L-POST-" + dataset.name, "severity": "CRITICAL",
+                                           "result": "FAIL", "records_expected": counts[dataset.name],
+                                           "records_actual": actual, "business_values_match": None})
                             raise LoadError(f"Post-load row count mismatch for {dataset.name}")
                         cols = sql.SQL(", ").join(sql.Identifier(c) for c in dataset.columns)
                         mismatch = cursor.execute(sql.SQL(
@@ -582,24 +780,35 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
                         ).format(cols, sql.Identifier("stage_" + dataset.name), cols, sql.Identifier(dataset.name),
                                  cols, sql.Identifier(dataset.name), cols, sql.Identifier("stage_" + dataset.name))).fetchone()[0]
                         if mismatch:
+                            report.append({"check_id": "L-POST-" + dataset.name, "severity": "CRITICAL",
+                                           "result": "FAIL", "records_expected": counts[dataset.name],
+                                           "records_actual": actual, "business_values_match": False})
                             raise LoadError(f"Post-load value reconciliation failed for {dataset.name}")
-                        report.append({"check_id": "L-POST-" + dataset.name, "result": "PASS",
+                        report.append({"check_id": "L-POST-" + dataset.name, "severity": "CRITICAL", "result": "PASS",
                                        "records_expected": counts[dataset.name], "records_actual": actual,
                                        "business_values_match": True})
                         cursor.execute(
                             """INSERT INTO pipeline_audit.load_table_log
                                (load_run_id, table_name, records_received, records_loaded,
+                                records_rejected, records_unprocessed, records_rolled_back,
                                 records_inserted, records_updated, records_deleted, status)
-                               VALUES (%s,%s,%s,%s,%s,%s,%s,'SUCCESS')""",
+                               VALUES (%s,%s,%s,%s,0,0,0,%s,%s,%s,'SUCCESS')""",
                             (run_id, dataset.name, counts[dataset.name], actual,
                              changes[dataset.name]["records_inserted"], changes[dataset.name]["records_updated"],
                              changes[dataset.name]["records_deleted"]),
                         )
+                    report.extend(_postload_checks(cursor, counts))
                     cursor.execute(
                         """INSERT INTO pipeline_audit.committed_batches
-                           (batch_id, manifest_sha256, transformation_run_id, load_run_id, committed_at)
-                           VALUES (%s, %s, %s, %s, %s)""",
-                        (batch_id, manifest_digest, transformation_run_id, run_id, datetime.now(timezone.utc)),
+                           (batch_id, manifest_sha256, transformation_run_id, load_run_id, committed_at,
+                            source_snapshot_created_at, transformation_created_at)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                        (
+                            batch_id, manifest_digest, transformation_run_id, run_id,
+                            datetime.now(timezone.utc),
+                            _parse_aware_timestamp(manifest["source_snapshot_created_at"], "source_snapshot_created_at"),
+                            _parse_aware_timestamp(manifest["created_at"], "created_at"),
+                        ),
                     )
                     cursor.execute(
                         """UPDATE pipeline_audit.load_runs SET status = 'SUCCESS', ended_at = %s,
@@ -611,6 +820,7 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
             "run_id": run_id, "batch_id": batch_id,
             "transformation_run_id": transformation_run_id,
             "manifest_sha256": manifest_digest,
+            "code_version": code_version,
             "status": "SKIPPED_DUPLICATE" if skipped else "SUCCESS",
             "records_loaded": {name: 0 if skipped else counts[name] for name in DATASET_BY_NAME},
             "validation_report": report,
@@ -630,7 +840,25 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
                              json.dumps(report + [{"check_id": "LOAD", "result": "FAIL"}]),
                              type(exc).__name__, "Load did not commit; inspect restricted database diagnostics.", run_id),
                         )
-                        _audit_table_counts(cursor, run_id, counts, status="FAILED")
+                        rejected_rows: dict[str, set[Any]] = {}
+                        for entry in report:
+                            for rejected in entry.get("rejected_records", []):
+                                table_name = rejected.get("table_name")
+                                row_ref = rejected.get("source_record_number", rejected.get("source_line_number"))
+                                if table_name in counts and row_ref is not None:
+                                    rejected_rows.setdefault(table_name, set()).add(row_ref)
+                        for name, received in counts.items():
+                            rejected = len(rejected_rows.get(name, set()))
+                            rolled_back = rows_written.get(name, 0)
+                            unprocessed = max(0, received - rejected - rolled_back)
+                            cursor.execute(
+                                """INSERT INTO pipeline_audit.load_table_log
+                                   (load_run_id, table_name, records_received, records_loaded,
+                                    records_rejected, records_unprocessed, records_rolled_back,
+                                    records_inserted, records_updated, records_deleted, status)
+                                   VALUES (%s,%s,%s,0,%s,%s,%s,0,0,0,'FAILED')""",
+                                (run_id, name, received, rejected, unprocessed, rolled_back),
+                            )
             except Exception as audit_exc:
                 raise LoadError("Load failed and its audit failure record could not be persisted") from audit_exc
         raise

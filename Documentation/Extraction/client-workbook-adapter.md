@@ -27,7 +27,7 @@ The workbook contains `source_file_sha256` and `source_row_number`, which identi
 
 Schema-only profiling found 359 price-list rows, 493 unique order composites, and 1,538 item rows. 1,524 item rows matched both an order and a price-list product; 10 had no matching order, and 4 had no matching product. Those 14 source row locators are quarantined; no raw row values are copied to logs. Two orders have no item rows and remain orders.
 
-The source quantity and order amount fields contain more decimal places than the earlier `INTEGER`/`DECIMAL(12,2)` schema could preserve. The canonical `order_items.quantity` and `orders.total_amount` columns use unconstrained PostgreSQL `NUMERIC` to avoid silent rounding. This is an extraction-stage preservation choice; downstream transformation may apply a separately approved business rounding rule.
+The source quantity and order amount fields contain more decimal places than the earlier `INTEGER`/`DECIMAL(12,2)` schema could preserve. The canonical `order_items.quantity` and `orders.total_amount` columns use unconstrained PostgreSQL `NUMERIC` to avoid silent rounding. The current Stage 2 transformation preserves source order-total and item-quantity precision without rounding; it rounds only derived line amounts to two decimal places.
 
 ## Output and remaining limitations
 

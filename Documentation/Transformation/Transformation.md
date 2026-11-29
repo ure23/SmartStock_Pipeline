@@ -94,52 +94,61 @@ Before cleaning, Stage 2 profiles the incoming batch and cumulative reference st
 
 | Synthetic fixture finding | Affected / total | Evidence |
 | --- | ---: | --- |
-| Product-name whitespace (`P-01`) | 1 / 1 (100%) | `test_profile_reports_rule_linked_aggregate_counts_without_source_samples` |
-| Blank product name / negative product price (`P-02`, `P-03`) | 1 / 1 each | `test_profile_reports_missing_formats_domain_issues_and_percentages_for_every_table` |
-| Invalid inventory quantity / orphan product (`P-05`, `P-06a`) | 1 / 1 each | Same synthetic profile test |
-| Invalid order date, unmapped status, negative total (`P-07`–`P-09`) | 1 / 2 each (50%) | Same synthetic profile test |
-| Fractional quantity, negative item price, missing order/product reference (`P-10`–`P-12b`) | 1 / 2 each (50%) | Same synthetic profile test |
-| Orphan movement product, unmapped movement type, zero quantity (`P-06b`, `P-13`, `P-14`) | 1 / 1 each | Same synthetic profile test |
+| Product-name whitespace (`P-01`) and category whitespace (`P-01b`) | 1 / 1 each (100%) | `test_profile_reports_rule_linked_aggregate_counts_without_source_samples` |
+| Whitespace in order status (`P-01c`) and movement type (`P-01d`) | 0 / 2 (0%); 0 / 1 (0%) | Same baseline fixture |
+| Duplicate product key (`P-04`) | 0 / 1 (0%); Stage 1 rejects duplicate keys before an approved handover | Same baseline fixture; duplicate rejection tested separately |
+| Required product name / negative product price (`P-02`, `P-03`) | 1 / 1 each (100%) | `test_profile_reports_missing_formats_domain_issues_and_percentages_for_every_table` |
+| Negative product reorder level (`P-03b`) | 1 / 1 (100%) in the deliberately-invalid fixture; baseline 0 / 1 (0%) | `test_profile_reports_missing_formats_domain_issues_and_percentages_for_every_table` |
+| Invalid inventory quantity / inventory orphan (`P-05`, `P-06a`) | 1 / 1 each (100%) | Same deliberately-invalid fixture |
+| Negative inventory reorder level (`P-05b`) | 1 / 1 (100%) in the deliberately-invalid fixture; baseline 0 / 1 (0%) | `test_profile_reports_missing_formats_domain_issues_and_percentages_for_every_table` |
+| Invalid order date, unmapped status, negative total (`P-07`–`P-09`) | 1 / 2 each (50%) | Same deliberately-invalid fixture |
+| Nonpositive item quantity, negative item price, missing order/product reference (`P-10`–`P-12b`) | 1 / 2 each (50%) | Same deliberately-invalid fixture |
+| Orphan movement product, unmapped movement type, zero movement quantity (`P-06b`, `P-13`, `P-14`) | 1 / 1 each (100%) | Same deliberately-invalid fixture |
+| Unsupported control characters by source table (`P-15-*`) | 0 / 1, 0 / 1, 0 / 2, 0 / 2, 0 / 1 (0% each) | Baseline fixture; one finding per source table |
 
-The tests also verify all five input tables are profiled, empty findings use zero counts, percentages are computed, and serialized reports do not contain the synthetic source values. Client-specific counts remain unknown pending approved business configuration and an authorized client-data run.
+These are measured **synthetic fixtures**, not live pipeline data. The intentionally-invalid fixture measures each listed issue; the baseline fixture measures the zero/clean cases. Client-specific counts remain unknown pending approved mappings and an authorized client-data run. The tests also verify all five input tables are profiled, zero-row batches use a null percentage rather than dividing by zero, and serialized reports do not contain source-cell values.
 
-| Table/column | Issue type | Example to investigate (illustrative) | Affected records | Planned treatment |
+| Table/column | Issue type | Example to investigate (synthetic illustration) | Synthetic fixture affected count | Planned treatment |
 | --- | --- | --- | --- | --- |
-| `products_materials.product_name` | Leading/trailing spaces or blank value | `"  Clear Glass  "`, `""` | **Pending profiling** | C-01, C-02 |
-| `products_materials.unit_price` | Invalid negative price | `-150.00` | **Pending profiling** | C-03 |
-| `products_materials.product_id` | Duplicate key in handover/reference merge | Same `product_id` appearing twice | **Pending profiling** | C-04 |
-| `inventory.quantity_on_hand` | Missing/negative quantity | `NULL`, `-3` | **Pending profiling** | C-05 |
-| `inventory.product_id` | Orphan reference | Product ID absent from approved product state | **Pending profiling** | C-06 |
-| `orders.order_date` | Unparseable date | `31/31/2026` | **Pending profiling** | S-01 |
-| `orders.status` | Missing/unrecognized code | `"unknown-code"` | **Pending profiling** | C-07, S-04 |
-| `orders.total_amount` | Missing or negative recorded order amount | `NULL`, `-100.00` | **Pending profiling** | C-12, S-03 |
-| `order_items.quantity` | Zero/negative quantity | `0`, `-2` | **Pending profiling** | C-08 |
-| `order_items.unit_price` | Missing/negative price | `NULL`, `-20` | **Pending profiling** | C-09 |
-| `order_items.order_id`, `product_id` | Missing parent reference | ID not found in approved order/product state | **Pending profiling** | C-06 |
-| `stock_movements.movement_type` | Nonstandard/unrecognized code | `" IN "`, `"???"` | **Pending profiling** | S-05 |
-| `stock_movements.quantity` | Zero quantity or ambiguous negative sign | `0`, `-5` | **Pending profiling** | C-10 |
-| Dates/numerics in all CSVs | Conversion problems | `"not-a-date"`, `"12x"` | **Pending profiling** | S-01, S-02, S-03 |
+| `products_materials.product_name`, `.category`; `orders.status`; `stock_movements.movement_type` | Leading/trailing spaces | `"  Clear Glass  "`, `" glass "`, `" delivered "`, `" IN "` | P-01 1/1 (100%); P-01b 1/1 (100%); P-01c 0/2 (0%); P-01d 0/1 (0%) | C-01; trim and count changes |
+| `products_materials.product_name` | Blank required value | `""` | P-02 1/1 (100%) in invalid fixture | C-02; quarantine without fabricating |
+| `products_materials.unit_price` | Invalid/negative price | `-150.00` | P-03 1/1 (100%) in invalid fixture | C-03/S-03; quarantine |
+| `products_materials.reorder_level` | Invalid/negative optional reorder level | `-1` | P-03b 1/1 (100%) in invalid fixture | C-03/S-02; quarantine; blank remains nullable |
+| `products_materials.product_id` | Duplicate key | Same `product_id` in two rows | P-04 0/1 (0%) in baseline; Stage 1 duplicate-key test rejects both copies | C-04; fail closed |
+| `inventory.quantity_on_hand` | Missing/negative quantity | `NULL`, `-3` | P-05 1/1 (100%) in invalid fixture | C-05/S-02; quarantine |
+| `inventory.reorder_level` | Invalid/negative optional reorder level | `-1` | P-05b 1/1 (100%) in invalid fixture | C-05/S-02; quarantine; blank remains nullable |
+| `inventory.product_id` | Orphan reference | Product ID absent from approved product state | P-06a 1/1 (100%) in invalid fixture | C-06; resolve approved reference, otherwise quarantine |
+| `orders.order_date` | Unparseable date | `31/31/2026` | P-07 1/2 (50%) in invalid fixture | S-01; quarantine |
+| `orders.status` | Missing/unrecognized code | `"unknown-code"` | P-08 1/2 (50%) in invalid fixture | C-07/S-04; quarantine pending source-code review |
+| `orders.total_amount` | Missing or negative recorded total | `NULL`, `-100.00` | P-09 1/2 (50%) in invalid fixture | C-12/S-03; reject invalid; exclude missing amount from sales aggregate with reason |
+| `order_items.quantity` | Invalid, zero, or negative quantity | `0`, `-2` | P-10 1/2 (50%) in invalid fixture; positive fractional NUMERIC values are valid | C-08/S-02; quarantine invalid/nonpositive values without rounding |
+| `order_items.unit_price` | Missing/negative price | `NULL`, `-20` | P-11 1/2 (50%) in invalid fixture | C-09/S-03; quarantine |
+| `order_items.order_id`, `product_id` | Missing parent reference | ID absent from approved order/product state | P-12a and P-12b 1/2 (50%) each in invalid fixture | C-06; resolve approved reference, otherwise quarantine |
+| `stock_movements.product_id` | Orphan reference | Product ID absent from approved product state | P-06b 1/1 (100%) in invalid fixture | C-06; resolve approved reference, otherwise quarantine |
+| `stock_movements.movement_type` | Nonstandard/unrecognized code | `" IN "`, `"???"` | P-01d 0/1 (0%) baseline; P-13 1/1 (100%) invalid fixture | C-01/S-05; trim, map only configured values, otherwise quarantine |
+| `stock_movements.quantity` | Zero/negative or ambiguous sign | `0`, `-5` | P-14 1/1 (100%) in invalid fixture | C-10/S-02; quarantine; do not infer direction from sign |
+| Text fields in each of the five source tables | Unsupported control characters | `[control character]` | P-15: 0 / source-table row count (0%) in baseline fixture | C-11; remove only configured non-meaningful controls and log |
 
-When an approved client-data profile is run, replace each “Pending profiling” field with its measured value in the form `affected_count / total_records (percent)`; use `0 / N (0%)` when none are affected, and report zero-row batches separately. Percent = `100 × affected_count / total_records`. Every activated C/S rule should correspond to a confirmed issue category or an explicitly labeled preventive validation check.
+Client-data affected counts are **not available**; do not substitute these synthetic fixture rates for them. Percent = `100 × affected_count / total_records`; for an empty source table, report `0 / 0 (N/A)` and flag the empty dataset for reviewer attention. Every C/S rule above maps to a profile issue or is explicitly preventive.
 
 ## 3. Data Cleaning Rules
 
 All cleaning modifications, metric exclusions, and rejections must be traceable by rule ID, source row key, batch ID, and reason. Duplicate primary keys are rejected by the Stage 1 gate and fail closed if they reach the Stage 2 input; Stage 2 does not choose a winning duplicate version or silently discard a row.
 
-| Rule ID / name | Target | Condition | Action | Justification |
-| --- | --- | --- | --- | --- |
-| **C-01 Trim text** | `products_materials.product_name`, `.category`; `orders.status`; `stock_movements.movement_type` | Leading or trailing whitespace | Trim whitespace; count modified rows | Avoid mismatches in display, grouping, and code matching |
-| **C-02 Required product name** | `products_materials.product_name` | Null or empty after trimming | Quarantine row; do not fabricate a name | Product dimension requires a meaningful label |
-| **C-03 Nonnegative product price/reorder level** | `products_materials.unit_price`, `.reorder_level` | Missing/invalid/negative price, invalid reorder level, or negative reorder level | Quarantine the product row; no default value is substituted | Avoid invalid price and stock-threshold calculations |
-| **C-04 Duplicate-key guard** | Each table's source primary key | Duplicate key in a Stage 2 input batch | Fail closed with a transformation error; do not select a “latest” record or publish partial output. Stage 1 already rejects duplicate input keys. | Prevent double counts and arbitrary overwrites |
-| **C-05 Valid inventory quantity/reorder level** | `inventory.quantity_on_hand`, `.reorder_level` | Missing/invalid/negative quantity or invalid/negative optional reorder level | Quarantine the inventory row; a missing reorder level is allowed and yields `UNCLASSIFIED` for a positive stock quantity | Prevent invalid stock snapshots without inventing a threshold |
-| **C-06 Orphan relationship** | `inventory.product_id`, `order_items.order_id` / `.product_id`, `stock_movements.product_id` | Linked parent ID absent from approved reference state | Try the approved reference snapshot; otherwise quarantine with missing-parent reason | Avoid invalid fact-to-dimension links |
-| **C-07 Missing/unrecognized order status** | `orders.status` | Blank or not found in configured allowed values | Quarantine pending source-code review | Do not assign a false business state |
-| **C-08 Positive order quantity** | `order_items.quantity` | Missing, invalid, fractional, zero, or negative value | Quarantine; the current contract accepts positive whole integers only | Preserve correct demand quantities |
-| **C-09 Valid order-item price** | `order_items.unit_price` | Null, nonnumeric, or negative | Quarantine | Prevent invented line amounts |
-| **C-10 Positive movement quantity** | `stock_movements.quantity` | Missing/invalid, zero, or negative value | Quarantine; current implementation accepts positive whole-number quantities only, while direction comes from the configured movement-type map | Avoid incorrect movement totals without assuming sign conventions |
-| **C-11 Invalid control characters** | Text fields | Unsupported control characters | Remove only non-meaningful control characters; keep ordinary printable and international characters; log changes | Maintain readable, safe structured output |
-| **C-12 Valid order total** | `orders.total_amount` | Invalid representation or negative recorded total | Reject invalid/negative values. A missing total is allowed on the order dimension but that order is excluded from the sales-amount aggregate with a `B-06` audit reason; do not replace it with a line sum | Keep recorded order totals distinct from derived line amounts |
+| Rule ID / name | Target | Condition | Action | Justification | Profile finding(s) |
+| --- | --- | --- | --- | --- | --- |
+| **C-01 Trim text** | `products_materials.product_name`, `.category`; `orders.status`; `stock_movements.movement_type` | Leading or trailing whitespace | Trim whitespace; count modified rows | Avoid mismatches in display, grouping, and code matching | P-01, P-01b, P-01c, P-01d |
+| **C-02 Required product name** | `products_materials.product_name` | Null or empty after trimming | Quarantine row; do not fabricate a name | Product dimension requires a meaningful label | P-02 |
+| **C-03 Nonnegative product price/reorder level** | `products_materials.unit_price`, `.reorder_level` | Missing/invalid/negative price, invalid reorder level, or negative reorder level | Quarantine the product row; no default value is substituted | Avoid invalid price and stock-threshold calculations | P-03, P-03b |
+| **C-04 Duplicate-key guard** | Each table's source primary key | Duplicate key in a Stage 2 input batch | Fail closed with a transformation error; do not select a “latest” record or publish partial output. Stage 1 already rejects duplicate input keys. | Prevent double counts and arbitrary overwrites | P-04 (zero in approved fixture; upstream Stage 1 rejects duplicates) |
+| **C-05 Valid inventory quantity/reorder level** | `inventory.quantity_on_hand`, `.reorder_level` | Missing/invalid/negative quantity or invalid/negative optional reorder level | Quarantine the inventory row; a missing reorder level is allowed and yields `UNCLASSIFIED` for a positive stock quantity | Prevent invalid stock snapshots without inventing a threshold | P-05, P-05b |
+| **C-06 Orphan relationship** | `inventory.product_id`, `order_items.order_id` / `.product_id`, `stock_movements.product_id` | Linked parent ID absent from approved reference state | Try the approved reference snapshot; otherwise quarantine with missing-parent reason | Avoid invalid fact-to-dimension links | P-06a, P-06b, P-12a, P-12b |
+| **C-07 Missing/unrecognized order status** | `orders.status` | Blank or not found in configured allowed values | Quarantine pending source-code review | Do not assign a false business state | P-08 |
+| **C-08 Positive order quantity** | `order_items.quantity` | Missing, non-finite, zero, or negative value | Quarantine; preserve every positive finite NUMERIC value without rounding | Preserve source quantity precision and correct demand totals | P-10 |
+| **C-09 Valid order-item price** | `order_items.unit_price` | Null, nonnumeric, or negative | Quarantine | Prevent invented line amounts | P-11 |
+| **C-10 Positive movement quantity** | `stock_movements.quantity` | Missing/invalid, zero, or negative value | Quarantine; current implementation accepts positive whole-number quantities only, while direction comes from the configured movement-type map | Avoid incorrect movement totals without assuming sign conventions | P-14 |
+| **C-11 Invalid control characters** | Text fields | Unsupported control characters | Remove only non-meaningful control characters; keep ordinary printable and international characters; log changes | Maintain readable, safe structured output | P-15-<source_table> |
+| **C-12 Valid order total** | `orders.total_amount` | Invalid representation or negative recorded total | Reject invalid/negative values. A missing total is allowed on the order dimension but that order is excluded from the sales-amount aggregate with a `B-06` audit reason; do not replace it with a line sum | Keep recorded order totals distinct from derived line amounts | P-09 |
 
 **Missing-value policy:** Reject/quarantine rows when required identifiers, quantities, prices, valid dates, or required join references are missing; preserve nullable optional fields where the output contract allows them (for example, `stock_movements.reference_id`). Never replace unknown business facts with `0`, the current date, or an assumed status.
 
@@ -150,8 +159,8 @@ All cleaning modifications, metric exclusions, and rejections must be traceable 
 | Rule ID | Column(s) | Input representation | Standard output | On failure |
 | --- | --- | --- | --- | --- |
 | **S-01 Date/time** | `orders.order_date`, `stock_movements.movement_date`, `products_materials.updated_at`, `inventory.last_updated` | CSV date/time strings | Valid date (`YYYY-MM-DD`) for `orders.order_date`; timestamp (`YYYY-MM-DD HH:MM:SS`) for PostgreSQL `TIMESTAMP`-based fields; include an offset only when the source actually provides a timezone-aware timestamp | Quarantine row and log parse error |
-| **S-02 Quantities** | `order_items.quantity`, `stock_movements.quantity`, `inventory.quantity_on_hand`, reorder levels | Numeric/text representation | `INTEGER` where whole units are required by source; no silent rounding of fractions | Quarantine invalid conversion |
-| **S-03 Monetary data** | Product/order-item prices, `orders.total_amount` | Numeric/text representation | `DECIMAL(12,2)` for recorded monetary fields; use fixed decimal arithmetic and `ROUND_HALF_UP` only when computing derived monetary amounts | Quarantine invalid conversion; review values exceeding precision |
+| **S-02 Quantities** | `order_items.quantity`, `stock_movements.quantity`, `inventory.quantity_on_hand`, reorder levels | Numeric/text representation | Preserve `order_items.quantity` as unconstrained `NUMERIC`; use `INTEGER` for stock movement, inventory counts, and reorder levels as declared by their source contracts | Quarantine invalid conversion; never round source order quantities |
+| **S-03 Monetary data** | Product/order-item prices, `orders.total_amount` | Numeric/text representation | Preserve `orders.total_amount` as unconstrained `NUMERIC`; source unit prices remain `DECIMAL(12,2)`; compute `line_amount` with decimal arithmetic and `ROUND_HALF_UP` to two places | Quarantine invalid conversion; do not silently round recorded totals |
 | **S-04 Order status** | `orders.status` | Source codes | Trim whitespace, then apply the exact configured source-to-canonical map; no case folding is applied | Quarantine blank or unmapped status |
 | **S-05 Stock movement type** | `stock_movements.movement_type` | Source code variants | Trim whitespace, then apply the exact configured movement-type map to `IN` / `OUT`; no case folding is applied | Quarantine unmapped value; mapping meaning must be explicitly approved |
 | **S-06 Product category** | `products_materials.category` | Category display text | Trim whitespace and preserve the cleaned source category; no category remapping is implemented | Keep distinct source categories separate |
@@ -159,7 +168,7 @@ All cleaning modifications, metric exclusions, and rejections must be traceable 
 
 **Time zone:** The business operates in the Philippines. A PostgreSQL `TIMESTAMP` value without a time zone must not be assigned a UTC or Manila offset by guesswork. Confirm source timestamp semantics first; then use one documented reporting timezone when deriving month/year, recorded in the transformation metadata.
 
-**Precision:** Use decimal arithmetic for currency, not binary floating-point. Keep unrounded intermediate arithmetic where practicable and round monetary output to two decimal places. For measurements sold in fractional units, change quantity type only after verifying the underlying contract.
+**Precision:** Use decimal arithmetic, not binary floating-point. Preserve source `orders.total_amount` and `order_items.quantity` at their incoming decimal precision through dimensions, facts, aggregates, and the warehouse. Round only derived `fact_order_item.line_amount` to two decimal places as specified by B-01; do not round the recorded order total or ordered quantity.
 
 **Reference values:** Currency code `PHP` applies only to verified Philippine-peso monetary fields. Unit of measure is not in the listed extracted columns; **do not create or convert physical units** in Stage 2 without verified unit data. No country/region conversion is required by this dataset.
 
@@ -202,12 +211,12 @@ The following nine datasets are implemented Stage 2 CSV outputs. Column order is
 | Output table | Columns and target types | Keys / constraints |
 | --- | --- | --- |
 | `dim_product` | `product_id` INTEGER **required**; `product_name` VARCHAR **required**; `category` VARCHAR **optional**; `unit_price` DECIMAL(12,2) **required**; `reorder_level` INTEGER **optional**; `product_status` VARCHAR **optional**; `updated_at` TIMESTAMP **optional** | PK `product_id`; nonnegative price/reorder level |
-| `dim_order` | `order_id` INTEGER **required**; `customer_id` INTEGER **optional**; `order_date` DATE **required**; `order_status` VARCHAR **required**; `reported_total_amount` DECIMAL(12,2) **optional** | PK `order_id`; valid mapped status |
-| `fact_order_item` | `order_item_id` INTEGER **required**; `order_id` INTEGER **required**; `product_id` INTEGER **required**; `order_date` DATE **required**; `order_status` VARCHAR **required**; `quantity` INTEGER **required**; `unit_price` DECIMAL(12,2) **required**; `line_amount` DECIMAL(12,2) **required** | PK `order_item_id`; FK `order_id` → `dim_order`; FK `product_id` → `dim_product`; quantity > 0 |
+| `dim_order` | `order_id` INTEGER **required**; `customer_id` INTEGER **optional**; `order_date` DATE **required**; `order_status` VARCHAR **required**; `reported_total_amount` NUMERIC **optional** | PK `order_id`; valid mapped status; preserve source total precision |
+| `fact_order_item` | `order_item_id` INTEGER **required**; `order_id` INTEGER **required**; `product_id` INTEGER **required**; `order_date` DATE **required**; `order_status` VARCHAR **required**; `quantity` NUMERIC **required**; `unit_price` DECIMAL(12,2) **required**; `line_amount` DECIMAL(12,2) **required** | PK `order_item_id`; FK `order_id` → `dim_order`; FK `product_id` → `dim_product`; quantity > 0; preserve source quantity precision |
 | `fact_inventory_snapshot` | `inventory_id` INTEGER **required**; `product_id` INTEGER **required**; `quantity_on_hand` INTEGER **required**; `reorder_level` INTEGER **optional**; `last_updated` TIMESTAMP **optional**; `stock_level` VARCHAR **optional** | PK `inventory_id` for latest-state output; FK `product_id` → `dim_product` |
 | `fact_stock_movement` | `movement_id` INTEGER **required**; `product_id` INTEGER **required**; `movement_date` TIMESTAMP **required**; `movement_month` CHAR(7) **required**; `movement_year` INTEGER **required**; `movement_direction` VARCHAR **required**; `quantity` INTEGER **required**; `reference_id` INTEGER **optional** | PK `movement_id`; FK `product_id` → `dim_product`; normalized quantity > 0; direction in source-approved `{IN, OUT}` |
-| `agg_monthly_product_demand` | `order_month` CHAR(7) **required**; `product_id` INTEGER **required**; `quantity_sold` INTEGER **required**; `movement_class` VARCHAR **optional** | Composite PK (`order_month`, `product_id`); product FK; quantity ≥ 0 |
-| `agg_monthly_order_sales` | `order_month` CHAR(7) **required**; `order_count` INTEGER **required**; `sales_amount` DECIMAL(12,2) **required** | PK `order_month`; counts/amounts ≥ 0 |
+| `agg_monthly_product_demand` | `order_month` CHAR(7) **required**; `product_id` INTEGER **required**; `quantity_sold` NUMERIC **required**; `movement_class` VARCHAR **optional** | Composite PK (`order_month`, `product_id`); product FK; quantity ≥ 0; preserve summed quantity precision |
+| `agg_monthly_order_sales` | `order_month` CHAR(7) **required**; `order_count` INTEGER **required**; `sales_amount` NUMERIC **required** | PK `order_month`; counts/amounts ≥ 0; preserve source total precision |
 | `agg_monthly_product_movement` | `movement_month` CHAR(7) **required**; `product_id` INTEGER **required**; `quantity_in` INTEGER **required**; `quantity_out` INTEGER **required** | Composite PK (`movement_month`, `product_id`); quantities ≥ 0 |
 | `agg_annual_stock_in` | `movement_year` INTEGER **required**; `product_id` INTEGER **required**; `quantity_in` INTEGER **required** | Composite PK (`movement_year`, `product_id`); quantity ≥ 0 |
 
@@ -229,7 +238,7 @@ Every output column in Section 6.1 is present in the implementation's ordered CS
 | --- | --- | --- | --- |
 | `dim_product` | `product_id` | `products_materials.product_id` | S-07 |
 | `dim_product` | `product_name` | `products_materials.product_name`, trimmed; reject blank | C-01, C-02 |
-| `dim_product` | `category` | `products_materials.category`; approved category map only | C-01, S-06 |
+| `dim_product` | `category` | `products_materials.category`; trim and preserve cleaned source category without remapping | C-01, S-06 |
 | `dim_product` | `unit_price` | `products_materials.unit_price`; nonnegative decimal | C-03, S-03 |
 | `dim_product` | `reorder_level` | `products_materials.reorder_level`; optional nonnegative integer | S-02 |
 | `dim_product` | `product_status` | `products_materials.status`; preserve as product status, not stock balance | C-01 |
@@ -243,7 +252,7 @@ Every output column in Section 6.1 is present in the implementation's ordered CS
 | `fact_order_item` | `order_id` | `order_items.order_id`, validated against `dim_order.order_id` | C-06, B-02 |
 | `fact_order_item` | `product_id` | `order_items.product_id`, validated against `dim_product.product_id` | C-06, B-03 |
 | `fact_order_item` | `order_date`, `order_status` | Lookup through `order_items.order_id = dim_order.order_id` | B-02 |
-| `fact_order_item` | `quantity` | `order_items.quantity`, validated positive integer | C-08, S-02 |
+| `fact_order_item` | `quantity` | `order_items.quantity`, validated positive finite NUMERIC and preserved without rounding | C-08, S-02 |
 | `fact_order_item` | `unit_price` | `order_items.unit_price`, validated decimal | C-09, S-03 |
 | `fact_order_item` | `line_amount` | `quantity * unit_price`, decimal with two places | B-01 |
 | `fact_inventory_snapshot` | `inventory_id` | `inventory.inventory_id` | S-07 |
@@ -298,7 +307,7 @@ Validate the input filenames, required columns, key relationships, and convertib
 
 **Reconciliation details:** For latest-state merging, account for incoming unique inserts, updates that replace existing keyed records, unchanged replays, duplicates, and quarantined input rows separately; do not label a valid update as a second sale. Do not use `input_rows = output_aggregate_rows + rejected_rows` for grouped outputs. Instead reconcile eligible contributing source/fact rows and quantity/amount totals, because many items intentionally produce one aggregate row. For joins, validate the parent key uniqueness and join row cardinality. Filtered-out records are counted by status and reason; cleaning modifications are counted separately as `records_modified`, not rejected.
 
-**Verification evidence:** synthetic profile/package tests cover value-free counts, percentages, all five tables, rule IDs, and no-source-value serialization. A synthetic approved package exercises the output manifest and checks V-01 through V-11; the current repository suite passed 103 tests on 2026-12-10. Fast/slow classification is covered at the 9/10-unit boundary; the V-10 gate and final handover decision are covered at 1%/2%. No client-derived package was transformed, so actual batch counts, client profiling, and business acceptance remain unverified.
+**Verification evidence:** synthetic profile/package tests cover value-free counts, percentages, all five tables, rule IDs, and no-source-value serialization. A synthetic approved package exercises the output manifest and checks V-01 through V-11; as of 2026-12-11, the full repository unit suite passed 109 tests, including timezone-aware Stage 1 snapshot timestamp propagation and rejection of a naive source timestamp. Fast/slow classification is covered at the 9/10-unit boundary; the V-10 gate and final handover decision are covered at 1%/2%. No client-derived package was transformed, so actual batch counts, client profiling, and business acceptance remain unverified.
 
 ## 8. Transformation Metadata and Log Specification
 
@@ -310,6 +319,7 @@ Each attempt creates one transformation-level manifest and a restricted per-run 
 | `parent_run_id` | Stage 1 extraction run | `pipeline_run_id` from the validated Stage 1 package |
 | `batch_id` | Logical Stage 1 batch | The parent `pipeline_run_id` |
 | `extraction_window` | Input window | Copied exactly from Stage 1 metadata |
+| `source_snapshot_created_at` | Stage 1 source snapshot ordering watermark | Timezone-aware Stage 1 `created_at`, normalized to UTC; Stage 3 uses it to reject stale cumulative snapshots |
 | `started_at`, `ended_at`, `duration_seconds` | Runtime timing | UTC ISO-8601 timestamps and elapsed seconds |
 | `status` | Stage 3 loader status | `SUCCESS` only for an approved package; otherwise the `MANUAL REVIEW` or `REJECTED` state |
 | `stage2_acceptance_status` | Stage 2 decision | `APPROVED`, `MANUAL REVIEW`, or `REJECTED`; failures before package completion are `FAILED` in the run-log manifest |
@@ -335,6 +345,7 @@ Each attempt creates one transformation-level manifest and a restricted per-run 
   "parent_run_id": "RUN-SYNTHETIC-1",
   "batch_id": "RUN-SYNTHETIC-1",
   "extraction_window": "full_snapshot",
+  "source_snapshot_created_at": "2026-01-01T00:00:00Z",
   "status": "SUCCESS",
   "stage2_acceptance_status": "APPROVED",
   "records_read": {"products_materials": 1, "inventory": 0, "orders": 1, "order_items": 1, "stock_movements": 0},
@@ -372,11 +383,11 @@ The run-log directory and files are owner-only (0700/0600). Retention duration, 
 
 Stage 1 owns extraction logs (source retrieval, extraction completeness, and source-to-staging checks). Stage 2 owns transformation logs (profiling, cleaning, conversion, aggregations, rejected data, and output validation). Keep log ownership and retention distinct even if both use shared infrastructure. Any separately retained audit records require an approved retention policy; no longer audit retention period is claimed here.
 
-**Quarantine fields (minimum):** `run_id`, `parent_run_id`, `batch_id`, `table_name`, `source_record_id`, `rule_id`, `rejection_reason`, `rejected_at`, and a restricted pointer to the input row when needed. Log a minimal data sample, not the entire original record when unnecessary.
+**Quarantine table (implemented as `quarantine.csv`):** The restricted per-run CSV is the Stage 2 tabular quarantine artifact; it contains `run_id`, `parent_run_id`, `batch_id`, `rejected_at`, `table_name`, `source_record_id`, `rule_id`, and `rejection_reason`. It is stored with the transformation output and checksummed in the manifest; this implementation does not insert rejected rows into a separate PostgreSQL quarantine table. The per-run logs and manifest also record rejected counts. Keep the artifact limited to row keys and reasons rather than copying full source records.
 
 ## 10. Transformation Acceptance and Handover Rules
 
-**Rejection-threshold decision (2026-12-10):** Following the project owner's instruction to resolve the open policy, adopt **1%** of row-level input records in a logical batch as the default limit. Count only rows actually rejected/quarantined; do not count rows that were cleaned and retained. At or below 1%, the batch may be automatically approved only if all critical checks pass and no other review warning exists. Above 1%, hold the batch for manual review. The explicitly configured threshold remains overridable only through an approved policy update, and each run records its effective value. This is a project default, not an observed rejection rate or evidence of client/business acceptance.
+**Rejection-threshold decision (2026-12-10):** Following the project owner's instruction to resolve the open policy, adopt **1%** of row-level input records in a logical batch as the default limit. Count only rows actually rejected/quarantined; do not count rows that were cleaned and retained. At or below 1%, the batch may be automatically approved only if all critical checks pass and no other review warning exists. Above 1%, hold the batch for manual review. The engineering rationale is to make automatic approval a small, measurable exception allowance while ensuring any critical integrity failure blocks regardless of percentage; it is not a client-approved tolerance or observed quality rate. The explicitly configured threshold remains overridable only through an approved policy update, and each run records its effective value. This is a project default, not evidence of client/business acceptance.
 
 | Condition | Acceptance criteria | Pipeline action | Decision / responsible role |
 | --- | --- | --- | --- |

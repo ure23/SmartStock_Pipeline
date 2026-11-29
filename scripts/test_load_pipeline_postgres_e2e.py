@@ -8,12 +8,15 @@ import os
 import shutil
 import sys
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import psycopg
 
 ROOT = Path(__file__).resolve().parents[1]
+HANDOVER_CREATED_AT_BASE = datetime(2026, 1, 1, tzinfo=timezone.utc)
+HANDOVER_COUNTER = 0
 sys.path.insert(0, str(ROOT))
 from smartstock_pipeline.db import DatabaseConfig, connect  # noqa: E402
 from smartstock_pipeline.load_pipeline import DATASETS, LoadError, load_pipeline  # noqa: E402
@@ -35,8 +38,16 @@ def read_env(path: Path) -> dict[str, str]:
 def make_handover(
     path: Path, *, label: str, orphan: bool = False, invalid_price: bool = False,
     duplicate_product: bool = False,
+    source_snapshot_created_at: str | None = None,
 ) -> None:
     path.mkdir(mode=0o700)
+    global HANDOVER_COUNTER
+    HANDOVER_COUNTER += 1
+    transformation_created_at = (
+        HANDOVER_CREATED_AT_BASE + timedelta(seconds=HANDOVER_COUNTER)
+    ).isoformat().replace("+00:00", "Z")
+    if source_snapshot_created_at is None:
+        source_snapshot_created_at = transformation_created_at
     manifest = {
         "schema_version": "1",
         "run_id": f"TRF-{label}",
@@ -44,17 +55,19 @@ def make_handover(
         "batch_id": f"BATCH-{label}",
         "batch_window": "initial_baseline",
         "snapshot_type": "FULL_CUMULATIVE",
+        "source_snapshot_created_at": source_snapshot_created_at,
+        "created_at": transformation_created_at,
         "status": "SUCCESS",
         "datasets": {},
     }
     rows = {
         "dim_product": [[1, f"Synthetic {label}", "Demo", "not-a-price" if invalid_price else "2.50", 3, "active", "2026-01-01 00:00:00"]],
-        "dim_order": [[10, 99, "2026-01-02", "SYNTHETIC", "5.00"]],
-        "fact_order_item": [[20, 10, 999 if orphan else 1, "2026-01-02", "SYNTHETIC", 2, "2.50", "5.00"]],
+        "dim_order": [[10, 99, "2026-01-02", "SYNTHETIC", "5.1234"]],
+        "fact_order_item": [[20, 10, 999 if orphan else 1, "2026-01-02", "SYNTHETIC", "1.25", "2.50", "3.13"]],
         "fact_inventory_snapshot": [],
         "fact_stock_movement": [],
-        "agg_monthly_product_demand": [],
-        "agg_monthly_order_sales": [],
+        "agg_monthly_product_demand": [["2026-01", 1, "1.25", "SLOW_MOVING"]],
+        "agg_monthly_order_sales": [["2026-01", 1, "5.1234"]],
         "agg_monthly_product_movement": [],
         "agg_annual_stock_in": [],
     }
@@ -134,19 +147,121 @@ def main() -> int:
             conn.execute(psycopg.sql.SQL("CREATE DATABASE {} OWNER {}").format(psycopg.sql.Identifier(test_db), psycopg.sql.Identifier(app_user)))
             created = True
         with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
-            conn.execute((ROOT / "db" / "warehouse_schema.sql").read_text(encoding="utf-8"), prepare=False)
+            schema_sql = (ROOT / "db" / "warehouse_schema.sql").read_text(encoding="utf-8")
+            conn.execute(psycopg.sql.SQL(schema_sql), prepare=False)
+            conn.execute("INSERT INTO warehouse.dim_product (product_id, product_name, unit_price, batch_id) VALUES (1, 'Legacy synthetic', 2.50, 'legacy')")
+            conn.execute("INSERT INTO warehouse.dim_order (order_id, order_date, order_status, reported_total_amount, batch_id) VALUES (10, '2026-01-02', 'SYNTHETIC', 5.00, 'legacy')")
+            conn.execute("INSERT INTO warehouse.fact_order_item (order_item_id, order_id, product_id, order_date, order_status, quantity, unit_price, line_amount, batch_id) VALUES (20, 10, 1, '2026-01-02', 'SYNTHETIC', 2, 2.50, 5.00, 'legacy')")
+            conn.execute("INSERT INTO warehouse.agg_monthly_product_demand (order_month, product_id, quantity_sold, batch_id) VALUES ('2026-01', 1, 2, 'legacy')")
+            conn.execute("INSERT INTO warehouse.agg_monthly_order_sales (order_month, order_count, sales_amount, batch_id) VALUES ('2026-01', 1, 5.00, 'legacy')")
+            for legacy_type in (
+                "ALTER TABLE warehouse.dim_order ALTER COLUMN reported_total_amount TYPE NUMERIC(12,2)",
+                "ALTER TABLE warehouse.fact_order_item ALTER COLUMN quantity TYPE INTEGER",
+                "ALTER TABLE warehouse.agg_monthly_product_demand ALTER COLUMN quantity_sold TYPE INTEGER",
+                "ALTER TABLE warehouse.agg_monthly_order_sales ALTER COLUMN sales_amount TYPE NUMERIC(12,2)",
+            ):
+                conn.execute(legacy_type)
+            conn.execute(psycopg.sql.SQL(schema_sql), prepare=False)  # widen legacy precision types
+            for table_name, column_name in (
+                ("dim_order", "reported_total_amount"),
+                ("fact_order_item", "quantity"),
+                ("agg_monthly_product_demand", "quantity_sold"),
+                ("agg_monthly_order_sales", "sales_amount"),
+            ):
+                actual_type = conn.execute(
+                    "SELECT format_type(atttypid, atttypmod) FROM pg_attribute "
+                    "WHERE attrelid = %s::regclass AND attname = %s",
+                    (f"warehouse.{table_name}", column_name),
+                ).fetchone()
+                assert actual_type == ("numeric",), (table_name, column_name, actual_type)
+            assert conn.execute("SELECT reported_total_amount FROM warehouse.dim_order WHERE order_id = 10").fetchone() == (Decimal("5.00"),)
+            assert conn.execute("SELECT quantity FROM warehouse.fact_order_item WHERE order_item_id = 20").fetchone() == (Decimal("2"),)
+            assert conn.execute("SELECT quantity_sold FROM warehouse.agg_monthly_product_demand WHERE order_month = '2026-01' AND product_id = 1").fetchone() == (Decimal("2"),)
+            assert conn.execute("SELECT sales_amount FROM warehouse.agg_monthly_order_sales WHERE order_month = '2026-01'").fetchone() == (Decimal("5.00"),)
+            conn.execute(psycopg.sql.SQL(schema_sql), prepare=False)  # DDL remains idempotent
+            conn.execute(
+                """INSERT INTO pipeline_audit.load_runs
+                   (load_run_id, batch_id, transformation_run_id, manifest_sha256,
+                    code_version, status, started_at)
+                   VALUES ('LOAD-legacy-watermark', 'BATCH-legacy-watermark', 'TRF-legacy', %s,
+                           'legacy-test', 'SUCCESS', %s)""",
+                ("a" * 64, datetime.now(timezone.utc)),
+            )
+            conn.execute(
+                "ALTER TABLE pipeline_audit.committed_batches "
+                "DROP COLUMN source_snapshot_created_at, DROP COLUMN transformation_created_at"
+            )
+            conn.execute(
+                """INSERT INTO pipeline_audit.committed_batches
+                   (batch_id, manifest_sha256, transformation_run_id, load_run_id, committed_at)
+                   VALUES ('BATCH-legacy-watermark', %s, 'TRF-legacy', 'LOAD-legacy-watermark', %s)""",
+                ("b" * 64, datetime.now(timezone.utc)),
+            )
+            conn.execute(psycopg.sql.SQL(schema_sql), prepare=False)  # migrate legacy watermark columns
+            migrated_columns = conn.execute(
+                "SELECT attname, format_type(atttypid, atttypmod) "
+                "FROM pg_attribute WHERE attrelid = 'pipeline_audit.committed_batches'::regclass "
+                "AND attname IN ('source_snapshot_created_at', 'transformation_created_at') "
+                "AND NOT attisdropped ORDER BY attname"
+            ).fetchall()
+            assert migrated_columns == [
+                ("source_snapshot_created_at", "timestamp with time zone"),
+                ("transformation_created_at", "timestamp with time zone"),
+            ]
+            assert conn.execute(
+                "SELECT source_snapshot_created_at, transformation_created_at "
+                "FROM pipeline_audit.committed_batches WHERE batch_id = 'BATCH-legacy-watermark'"
+            ).fetchone() == (None, None)
+
+        legacy = scratch / "legacy-missing-watermark"
+        make_handover(legacy, label="legacy-check")
+        try:
+            load_pipeline(legacy, config=app)
+        except LoadError as exc:
+            assert "Out-of-order batch" in str(exc)
+        else:
+            raise AssertionError("Legacy committed snapshot without a watermark was replaced")
+        with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app_password, connect_timeout=5) as conn:
+            legacy_failure = conn.execute(
+                "SELECT status, validation_report FROM pipeline_audit.load_runs "
+                "WHERE batch_id = 'BATCH-legacy-check' ORDER BY started_at DESC LIMIT 1"
+            ).fetchone()
+            assert legacy_failure is not None
+            assert legacy_failure[0] == "FAILED"
+            assert any(entry.get("check_id") == "L-PRE-08" and entry.get("result") == "FAIL" for entry in legacy_failure[1])
+            conn.execute("DELETE FROM pipeline_audit.committed_batches WHERE batch_id = 'BATCH-legacy-watermark'")
+            conn.execute("DELETE FROM pipeline_audit.load_runs WHERE load_run_id = 'LOAD-legacy-watermark'")
+
         good = scratch / "good"
         bad = scratch / "bad"
         make_handover(good, label="initial")
         result = load_pipeline(good, config=app)
         assert result["status"] == "SUCCESS"
+        assert result["code_version"]
         assert result["records_loaded"]["dim_product"] == 1
+        post_checks = [item for item in result["validation_report"] if item["check_id"].startswith("L-POST-")]
+        assert {item["check_id"] for item in post_checks} >= {
+            "L-POST-01", "L-POST-02", "L-POST-03", "L-POST-04", "L-POST-05", "L-POST-06"
+        }
+        assert all(item["result"] == "PASS" and item["severity"] == "CRITICAL" for item in post_checks)
         with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
             assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic initial",)
             assert conn.execute("SELECT COUNT(*) FROM warehouse.fact_order_item").fetchone() == (1,)
-            audit = conn.execute("SELECT status, batch_id FROM pipeline_audit.load_runs WHERE load_run_id = %s", (result["run_id"],)).fetchone()
-            assert audit == ("SUCCESS", "BATCH-initial")
-            assert conn.execute("SELECT records_inserted, records_loaded FROM pipeline_audit.load_table_log WHERE load_run_id = %s AND table_name = 'dim_product'", (result["run_id"],)).fetchone() == (1, 1)
+            assert conn.execute("SELECT quantity, line_amount FROM warehouse.fact_order_item").fetchone() == (Decimal("1.25"), Decimal("3.13"))
+            assert conn.execute("SELECT quantity_sold FROM warehouse.agg_monthly_product_demand").fetchone() == (Decimal("1.25"),)
+            assert conn.execute("SELECT reported_total_amount FROM warehouse.dim_order").fetchone() == (Decimal("5.1234"),)
+            assert conn.execute("SELECT sales_amount FROM warehouse.agg_monthly_order_sales").fetchone() == (Decimal("5.1234"),)
+            audit = conn.execute("SELECT status, batch_id, code_version FROM pipeline_audit.load_runs WHERE load_run_id = %s", (result["run_id"],)).fetchone()
+            assert audit == ("SUCCESS", "BATCH-initial", result["code_version"])
+            product_log = conn.execute("SELECT records_inserted, records_updated, records_loaded FROM pipeline_audit.load_table_log WHERE load_run_id = %s AND table_name = 'dim_product'", (result["run_id"],)).fetchone()
+            assert product_log is not None and product_log[0] + product_log[1] == product_log[2] == 1
+            success_counts = conn.execute(
+                "SELECT records_received, records_loaded, records_rejected, records_unprocessed, records_rolled_back "
+                "FROM pipeline_audit.load_table_log WHERE load_run_id = %s", (result["run_id"],)
+            ).fetchall()
+            assert len(success_counts) == 9
+            assert all(received == loaded + rejected and unprocessed == rolled_back == rejected == 0
+                       for received, loaded, rejected, unprocessed, rolled_back in success_counts)
             assert conn.execute("SELECT manifest_sha256 FROM pipeline_audit.committed_batches WHERE batch_id = 'BATCH-initial'").fetchone()[0] == result["manifest_sha256"]
         duplicate = load_pipeline(good, config=app)
         assert duplicate["status"] == "SKIPPED_DUPLICATE"
@@ -178,7 +293,20 @@ def main() -> int:
             assert conn.execute("SELECT COUNT(*) FROM warehouse.fact_order_item").fetchone() == (1,)
             failed_run = conn.execute("SELECT status, error_code FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1").fetchone()
             assert failed_run == ("FAILED", "LoadError")
-            assert conn.execute("SELECT COUNT(*) FROM pipeline_audit.load_table_log WHERE load_run_id = (SELECT load_run_id FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1) AND status = 'FAILED'").fetchone() == (9,)
+            failed_load_id_row = conn.execute("SELECT load_run_id FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1").fetchone()
+            assert failed_load_id_row is not None
+            failed_load_id = failed_load_id_row[0]
+            failed_counts = conn.execute(
+                "SELECT records_received, records_loaded, records_rejected, records_unprocessed, records_rolled_back "
+                "FROM pipeline_audit.load_table_log WHERE load_run_id = %s AND status = 'FAILED'", (failed_load_id,)
+            ).fetchall()
+            assert len(failed_counts) == 9
+            assert all(received == loaded + rejected + unprocessed + rolled_back
+                       for received, loaded, rejected, unprocessed, rolled_back in failed_counts)
+            assert conn.execute(
+                "SELECT records_rejected, records_unprocessed FROM pipeline_audit.load_table_log "
+                "WHERE load_run_id = %s AND table_name = 'fact_order_item'", (failed_load_id,)
+            ).fetchone() == (1, 0)
             validation = conn.execute("SELECT validation_report FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1").fetchone()[0]
             orphan = next(item for entry in validation for item in entry.get("rejected_records", []))
             assert orphan["load_run_id"] == conn.execute("SELECT load_run_id FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1").fetchone()[0]
@@ -225,6 +353,43 @@ def main() -> int:
             assert all(item["record_key"] == {"product_id": 1} for item in duplicates)
             assert all(item["reason_code"] == "DUPLICATE_PRIMARY_KEY" for item in duplicates)
             assert "Synthetic duplicate duplicate-keys" not in json.dumps(validation)
+        newer = scratch / "newer"
+        make_handover(
+            newer, label="newer",
+            source_snapshot_created_at="2026-01-02T00:00:00Z",
+        )
+        newer_manifest = json.loads((newer / "manifest.json").read_text(encoding="utf-8"))
+        newer_result = load_pipeline(newer, config=app)
+        assert newer_result["status"] == "SUCCESS"
+        with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app_password, connect_timeout=5) as conn:
+            stored_order = conn.execute(
+                "SELECT source_snapshot_created_at, transformation_created_at "
+                "FROM pipeline_audit.committed_batches WHERE batch_id = 'BATCH-newer'"
+            ).fetchone()
+            assert stored_order == (
+                datetime.fromisoformat(newer_manifest["source_snapshot_created_at"].replace("Z", "+00:00")),
+                datetime.fromisoformat(newer_manifest["created_at"].replace("Z", "+00:00")),
+            )
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic newer",)
+
+        older = scratch / "older"
+        make_handover(
+            older, label="older",
+            source_snapshot_created_at="2025-12-31T23:59:59Z",
+        )
+        try:
+            load_pipeline(older, config=app)
+        except LoadError as exc:
+            assert "Out-of-order batch" in str(exc)
+        else:
+            raise AssertionError("Older source snapshot unexpectedly replaced the newer committed batch")
+        with psycopg.connect(host=app.host, port=port, dbname=test_db, user=app_user, password=app_password, connect_timeout=5) as conn:
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic newer",)
+            assert conn.execute(
+                "SELECT status FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-older' ORDER BY started_at DESC LIMIT 1"
+            ).fetchone() == ("FAILED",)
+        print("snapshot ordering: newer cumulative batch accepted; older source snapshot rejected with warehouse state preserved")
+
         print("synthetic PostgreSQL loader E2E: snapshot committed; duplicate skipped/rejected; FK and typed-COPY row references audited without rejected values; prior snapshot preserved")
         return 0
     finally:

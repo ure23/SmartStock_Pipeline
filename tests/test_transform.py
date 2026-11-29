@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
@@ -102,6 +103,33 @@ class TransformUnitTests(unittest.TestCase):
         outputs, _stats, _quarantine = _transform(self.state, config)
         self.assertEqual(outputs["agg_monthly_product_demand"][0]["movement_class"], "FAST_MOVING")
 
+    def test_fractional_order_quantities_and_order_amount_precision_are_preserved(self):
+        config = {**self.config, "fast_moving_min_monthly_quantity": 10}
+        self.state["orders"]["10"]["total_amount"] = "20.1256"
+        self.state["order_items"]["100"]["quantity"] = "9.75"
+        self.state["order_items"]["100"]["unit_price"] = "1.00"
+
+        outputs, stats, quarantine = _transform(self.state, config)
+        self.assertEqual(quarantine, [])
+        self.assertEqual(outputs["dim_order"][0]["reported_total_amount"], Decimal("20.1256"))
+        self.assertEqual(outputs["fact_order_item"][0]["quantity"], Decimal("9.75"))
+        self.assertEqual(outputs["agg_monthly_product_demand"][0]["quantity_sold"], Decimal("9.75"))
+        self.assertEqual(outputs["agg_monthly_order_sales"][0]["sales_amount"], Decimal("20.1256"))
+        self.assertEqual(outputs["agg_monthly_product_demand"][0]["movement_class"], "SLOW_MOVING")
+        stats.update({"batch_input_rows": stats["records_read"], "batch_rejected_rows": 0,
+                      "rejection_threshold": DEFAULT_REJECTION_THRESHOLD})
+        checks = {item["check_id"]: item for item in _validate_outputs(outputs, stats)}
+        self.assertEqual(checks["V-05"]["result"], "PASS")
+        self.assertEqual(checks["V-08"]["result"], "PASS")
+        profile_findings = {item["issue_id"]: item for item in _profile(self.state, config)["findings"]}
+        self.assertEqual(profile_findings["P-10"]["affected_count"], 0)
+
+        self.state["order_items"]["100"]["quantity"] = "10.25"
+        outputs, _stats, quarantine = _transform(self.state, config)
+        self.assertEqual(quarantine, [])
+        self.assertEqual(outputs["agg_monthly_product_demand"][0]["quantity_sold"], Decimal("10.25"))
+        self.assertEqual(outputs["agg_monthly_product_demand"][0]["movement_class"], "FAST_MOVING")
+
     def test_rejection_threshold_uses_inclusive_one_percent_boundary(self):
         outputs, stats, _quarantine = _transform(self.state, self.config)
         stats.update({"batch_input_rows": {"orders": 100}, "batch_rejected_rows": 1,
@@ -119,7 +147,7 @@ class TransformUnitTests(unittest.TestCase):
         self.assertEqual(outputs["dim_product"][0]["product_name"], "Clear Glass")
         self.assertEqual(outputs["fact_order_item"][0]["line_amount"].as_tuple().exponent, -2)
         self.assertEqual(outputs["agg_monthly_order_sales"][0]["order_count"], 1)
-        self.assertEqual(outputs["agg_monthly_order_sales"][0]["sales_amount"].__str__(), "20.13")
+        self.assertEqual(outputs["agg_monthly_order_sales"][0]["sales_amount"].__str__(), "20.125")
         self.assertEqual(outputs["agg_monthly_product_demand"][0]["quantity_sold"], 2)
         self.assertEqual(outputs["agg_monthly_product_demand"][0]["movement_class"], "SLOW_MOVING")
         self.assertEqual(outputs["fact_inventory_snapshot"][0]["stock_level"], "LOW_STOCK")
@@ -153,20 +181,30 @@ class TransformUnitTests(unittest.TestCase):
         self.assertEqual(checks["V-08"]["result"], "FAIL")
 
     def test_profile_reports_rule_linked_aggregate_counts_without_source_samples(self):
+        self.state["products_materials"]["1"]["reorder_level"] = ""
+        self.state["inventory"]["5"]["reorder_level"] = ""
         profile = _profile(self.state, self.config)
         findings = {item["issue_id"]: item for item in profile["findings"]}
         self.assertEqual(findings["P-01"]["affected_count"], 1)
         self.assertEqual(findings["P-01"]["affected_percent"], 100.0)
         self.assertEqual(findings["P-04"]["affected_count"], 0)
+        self.assertEqual((findings["P-04"]["total_records"], findings["P-04"]["affected_percent"]), (1, 0.0))
+        self.assertEqual((findings["P-03b"]["affected_count"], findings["P-03b"]["affected_percent"]), (0, 0.0))
+        self.assertEqual((findings["P-05b"]["affected_count"], findings["P-05b"]["affected_percent"]), (0, 0.0))
+        for table, row_count in {"products_materials": 1, "inventory": 1, "orders": 2,
+                                 "order_items": 2, "stock_movements": 1}.items():
+            finding = findings[f"P-15-{table}"]
+            self.assertEqual((finding["affected_count"], finding["total_records"], finding["affected_percent"]),
+                             (0, row_count, 0.0))
         self.assertTrue(all(item["sample_is_synthetic"] for item in profile["findings"]))
         serialized = json.dumps(profile)
         self.assertNotIn("Clear Glass", serialized)
 
     def test_profile_reports_missing_formats_domain_issues_and_percentages_for_every_table(self):
-        self.state["products_materials"]["1"].update({"product_name": "", "category": "", "unit_price": "-1"})
-        self.state["inventory"]["5"].update({"product_id": "999", "quantity_on_hand": "-2"})
+        self.state["products_materials"]["1"].update({"product_name": "", "category": "", "unit_price": "-1", "reorder_level": "-1"})
+        self.state["inventory"]["5"].update({"product_id": "999", "quantity_on_hand": "-2", "reorder_level": "-1"})
         self.state["orders"]["10"].update({"order_date": "32/01/2026", "status": "mystery", "total_amount": "-1"})
-        self.state["order_items"]["100"].update({"order_id": "999", "product_id": "999", "quantity": "1.5", "unit_price": "-1"})
+        self.state["order_items"]["100"].update({"order_id": "999", "product_id": "999", "quantity": "0", "unit_price": "-1"})
         self.state["stock_movements"]["7"].update({"product_id": "999", "movement_type": "???", "quantity": "0"})
 
         profile = _profile(self.state, self.config)
@@ -177,7 +215,8 @@ class TransformUnitTests(unittest.TestCase):
         self.assertEqual(profile["tables"]["orders"]["columns"]["order_date"]["invalid_format_count"], 1)
         self.assertEqual(profile["tables"]["orders"]["columns"]["order_date"]["invalid_format_percent"], 50.0)
         expected = {
-            "P-02": (1, 100.0), "P-03": (1, 100.0), "P-05": (1, 100.0),
+            "P-02": (1, 100.0), "P-03": (1, 100.0), "P-03b": (1, 100.0),
+            "P-05": (1, 100.0), "P-05b": (1, 100.0),
             "P-06a": (1, 100.0), "P-06b": (1, 100.0), "P-07": (1, 50.0),
             "P-08": (1, 50.0), "P-09": (1, 50.0), "P-10": (1, 50.0),
             "P-11": (1, 50.0), "P-12a": (1, 50.0), "P-12b": (1, 50.0),
@@ -254,8 +293,8 @@ class TransformPackageTests(unittest.TestCase):
             "validation_result": "PASS", "acceptance_status": "APPROVED"}))
         os.chmod(log_path, 0o600)
         counts = {table: len(files.get(table, [])) for table in CONTRACTS}
-        manifest = {"pipeline_run_id": run_id, "extraction_window": window, "validation_result": "PASS",
-                    "acceptance_status": "APPROVED", "log_ref": str(log_path), "extracted_row_counts": counts}
+        manifest = {"pipeline_run_id": run_id, "extraction_window": window, "created_at": "2026-01-01T00:00:00Z",
+                    "validation_result": "PASS", "acceptance_status": "APPROVED", "log_ref": str(log_path), "extracted_row_counts": counts}
         payloads = (("extraction_metadata.json", manifest),
                     ("acceptance.json", {"pipeline_run_id": run_id, "acceptance_status": "APPROVED"}),
                     ("handover_ready.json", {"pipeline_run_id": run_id, "acceptance_status": "APPROVED", "handover_status": "APPROVED"}))
@@ -295,6 +334,22 @@ class TransformPackageTests(unittest.TestCase):
 
             self.assertEqual(events, ["profile", "profile", "transform"])
 
+    def test_stage1_snapshot_timestamp_must_be_timezone_aware(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            handover = self._make_handover(root, "input", "RUN-NAIVE-TIMESTAMP", "full_snapshot", {})
+            metadata_path = handover / "extraction_metadata.json"
+            metadata = json.loads(metadata_path.read_text())
+            metadata["created_at"] = "2026-01-01T00:00:00"
+            metadata_path.write_text(json.dumps(metadata))
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(self_config()))
+            os.chmod(config_path, 0o600)
+            output = root / "output"
+            with self.assertRaisesRegex(TransformationError, "timezone-aware"):
+                self._run_transformation(handover, output, config_path, root / "state")
+            self.assertFalse(output.exists())
+
     def test_full_snapshot_package_publishes_approved_outputs_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -316,8 +371,8 @@ class TransformPackageTests(unittest.TestCase):
             log_path.write_text(json.dumps({"pipeline_run_id": run_id, "extraction_status": "SUCCESS",
                 "validation_result": "PASS", "acceptance_status": "APPROVED"}))
             os.chmod(log_path, 0o600)
-            manifest = {"pipeline_run_id": run_id, "extraction_window": "full_snapshot", "validation_result": "PASS",
-                        "acceptance_status": "APPROVED", "log_ref": str(log_path),
+            manifest = {"pipeline_run_id": run_id, "extraction_window": "full_snapshot", "created_at": "2026-01-01T00:00:00Z",
+                        "validation_result": "PASS", "acceptance_status": "APPROVED", "log_ref": str(log_path),
                         "extracted_row_counts": {k: len(v) for k, v in files.items()}}
             acceptance = {"pipeline_run_id": run_id, "acceptance_status": "APPROVED"}
             marker = {"pipeline_run_id": run_id, "acceptance_status": "APPROVED", "handover_status": "APPROVED"}
@@ -369,6 +424,7 @@ class TransformPackageTests(unittest.TestCase):
             self.assertTrue(manifest["idempotency_key"])
             self.assertEqual(manifest["status"], "SUCCESS")
             self.assertEqual(manifest["snapshot_type"], "FULL_CUMULATIVE")
+            self.assertEqual(manifest["source_snapshot_created_at"], "2026-01-01T00:00:00Z")
             self.assertEqual(set(manifest["datasets"]), set(OUTPUT_HEADERS))
             log_directory = root / "transformation-logs" / manifest["run_id"]
             self.assertEqual(stat_mode(root / "transformation-logs"), 0o700)

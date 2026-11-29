@@ -34,7 +34,7 @@ PostgreSQL is used as the primary database for structured SmartStock information
 
 **Extraction Process:**
 
-Python connects to the SmartStock PostgreSQL database and retrieves newly added or updated records from the selected source tables using the defined extraction field and extraction window. The extracted records are prepared as raw data for validation before proceeding to the Transformation Stage.
+Python connects to the SmartStock PostgreSQL database and compares each repeatable-read source snapshot with the prior successfully committed primary-key/content-hash state. The first run emits a full baseline; subsequent runs emit new or changed rows and deletion tombstones. The extracted records are prepared as raw data for validation before proceeding to the Transformation Stage.
 
 **Incremental Extraction Field and Logic:**
 
@@ -50,7 +50,7 @@ The installed host cron job runs the content-hash incremental entrypoint daily a
 
 ### 1.4 Extraction Scope
 
-The extraction includes the SmartStock information required by the analytics pipeline.
+The extraction includes only the five SmartStock source tables required by the analytics pipeline. Their complete column contracts, types, keys, relationships, and inclusion reasons are listed in Sections 2 and 6. The initial run exports the baseline; later runs scan the full repeatable-read snapshot and export only new or changed rows plus deletion tombstones, based on primary-key/content-hash comparison. The extraction window is a run-to-run content comparison, not a business-date cutoff.
 
 | Source Table / Data | Extraction Purpose |
 |---|---|
@@ -60,7 +60,7 @@ The extraction includes the SmartStock information required by the analytics pip
 | `order_items` | Retrieve product quantities and item-level transaction information |
 | `stock_movements` | Retrieve historical stock movement information |
 
-The extraction covers newly added or updated records within the defined extraction window of each batch run.
+The content comparison detects new, changed, and deleted keys visible in the current database snapshot. It scans all five source tables and is not bounded by a business-date or source-timestamp cutoff.
 
 ### 1.5 Source Limitations and Assumptions
 
@@ -109,7 +109,7 @@ The `inventory` table contains the current quantity and inventory status of prod
 | `product_id` | INT | Foreign Key → products_materials(product_id) | Identifies the related product/material |
 | `quantity_on_hand` | INT | — | Current available quantity |
 | `reorder_level` | INT | — | Reorder reference level |
-| `last_updated` | DATETIME | — | Latest inventory update |
+| `last_updated` | TIMESTAMP | — | Latest inventory update |
 
 **Reason for inclusion:** Inventory records are required for inventory level monitoring and inventory-related analysis.
 
@@ -157,7 +157,7 @@ The `stock_movements` table contains records of changes in product/material stoc
 | `product_id` | INT | Foreign Key → products_materials(product_id) | Identifies the related product/material |
 | `movement_type` | VARCHAR(30) | — | Type of stock movement |
 | `quantity` | INT | — | Quantity involved in the movement |
-| `movement_date` | DATETIME | — | Date and time of the stock movement |
+| `movement_date` | TIMESTAMP | — | Date and time of the stock movement |
 | `reference_id` | INT | — | Reference to the related transaction |
 
 **Reason for inclusion:** Stock movement records are required for monthly inventory movement analysis and fast-moving and slow-moving product classification.
@@ -193,7 +193,7 @@ The extraction validation checks are used to verify that the required SmartStock
 
 ## 4. Extraction Metadata and Log Specification
 
-The implemented exporters, contract validator, and incremental runner write a privacy-safe JSON metadata record when each run finishes. The incremental record carries `initial_baseline` or `content_changes_since:<previous_run_id>`; its `records_read` counts reflect the full source snapshot scanned, while `records_extracted` counts only new/changed rows. Deletions are reported separately in the batch manifest and `deletions.csv`. The successful run ID/time and row hashes are stored in database control tables, and the handover-ready marker is written only after validation, state commit, and successful run logging. These checks establish the batch's schema/relationship validity and content-diff processing against the current database snapshot; they do not establish completeness against an external source.
+The implemented exporters, contract validator, and incremental runner write a privacy-safe JSON metadata record when each run finishes. By default, logs are written to `logs/` relative to the process working directory; `SMARTSTOCK_LOG_DIR` or an explicit `log_dir` may select another project-controlled location. The incremental record carries `initial_baseline` or `content_changes_since:<previous_run_id>`; its `records_read` counts reflect the full source snapshot scanned, while `records_extracted` counts only new/changed rows. Deletions are reported separately in the batch manifest and `deletions.csv`. The successful run ID/time and row hashes are stored in database control tables, and the handover-ready marker is written only after validation, state commit, and successful run logging. These checks establish the batch's schema/relationship validity and content-diff processing against the current database snapshot; they do not establish completeness against an external source.
 
 | Field Name          | Purpose                                                                 | Example Value / Format         |
 | ------------------- | ----------------------------------------------------------------------- | ------------------------------ |
@@ -207,8 +207,12 @@ The implemented exporters, contract validator, and incremental runner write a pr
 | `records_rejected`  | Number of records not included in the extraction output, if applicable. | `0`                            |
 | `extraction_window` | Specifies baseline or last successful content-snapshot run | `initial_baseline` or `content_changes_since:RUN-...` |
 | `validation_result` | Records the outcome of extraction validation.                           | `PASS`                  |
+| `records` | Per-table `records_read`, `records_extracted`, and `records_rejected` counts. | `{"orders":{"records_read":250,"records_extracted":12,"records_rejected":0}}` |
 | `error_message`     | Documents the error encountered, if any.                                | `NULL`                         |
 | `validation_errors` | Stores table/column/row-level validation diagnostics without cell values. | `[]` or value-free location messages |
+| `validation_warnings` | Stores non-critical, value-free diagnostics that require review. | `[]` or location-only warnings |
+| `acceptance_status` | Records the handover decision, separate from technical run success. | `APPROVED / MANUAL REVIEW / REJECTED / NOT_EVALUATED` |
+| `log_ref` | Identifies the restricted JSON log used for audit and recovery. | `logs/RUN-<uuid>.json` |
 | `duration_seconds` | Records the total extraction time in seconds.                           | `5.0`                          |
 
 The metadata values shown above are examples only. Actual values will depend on the results of each extraction run.
@@ -229,13 +233,13 @@ The implemented extraction logs use a minimum 30-day retention period for succes
 | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Log Retention Period   | At least 30 days after each extraction run.                                                                                                          |
 | Justification          | Allows recent extraction runs to be reviewed for troubleshooting, auditing, and recovery.                                                            |
-| Storage Location       | Project-controlled storage designated for ETL pipeline logs.                                                                                         |
+| Storage Location       | Default: `logs/` relative to the process working directory; override with `SMARTSTOCK_LOG_DIR` or `log_dir`. The resolved directory must be project-controlled and owner-restricted. |
 | Access Permissions     | Access limited to authorized project team members responsible for the ETL pipeline.                                                                  |
 | Archiving Requirements | Logs required for ongoing investigations or audits may be retained beyond the standard retention period.                                             |
 | Deletion Rules         | Logs must not be deleted before the end of the defined retention period or while they are still required for troubleshooting, auditing, or recovery. |
 | Responsible Process    | The designated ETL or project administrator will manage log retention, archiving, and deletion.                                                      |
 
-Successful logs older than 30 days are removed only when a subsequent extraction run invokes retention cleanup. Failed, malformed, and otherwise unrecognized records are not automatically removed. Retention does not automatically know whether a successful log is still needed for an audit or recovery; operators must archive or preserve such records before cleanup. Logs are created with restrictive permissions; the authorized project operator is responsible for protecting any configured alternate log directory.
+The default storage is `logs/` relative to the extraction process working directory; the `SMARTSTOCK_LOG_DIR` environment variable or explicit `log_dir` argument may point to an alternate project-controlled location. Successful logs older than 30 days are removed only when a subsequent extraction run invokes retention cleanup. Failed, malformed, and otherwise unrecognized records are not automatically removed. Retention does not automatically know whether a successful log is still needed for an audit or recovery; operators must archive or preserve such records before cleanup. Logs are created with restrictive permissions; the authorized project operator is responsible for protecting any configured alternate log directory.
 
 ## 6. Extraction Data Contract and Naming Convention
 
@@ -269,26 +273,42 @@ These naming conventions help ensure that extracted fields remain identifiable a
 
 ## 6.3 Source-to-Standardized Field Mapping
 
-The source-to-standardized field mapping documents how source columns are represented in the extracted datasets. The SmartStock pipeline retains the documented source column names and data types unless a justified and documented transformation is required. The following table shows representative mappings from the five source tables.
+The source-to-standardized field mapping documents how every source column is represented in the extracted datasets. The SmartStock pipeline retains the documented source column names and data types unless a justified and documented transformation is required.
 
 | Source Column | Standardized Column | Source Type | Target Type | Mapping Type |
 |---|---|---|---|---|
-| `products_materials.product_id` | `product_id` | INT | INT | Direct mapping |
+| `products_materials.product_id` | `product_id` | INTEGER | INTEGER | Direct mapping |
 | `products_materials.product_name` | `product_name` | VARCHAR(150) | VARCHAR(150) | Direct mapping |
+| `products_materials.category` | `category` | VARCHAR(100) | VARCHAR(100) | Direct mapping |
 | `products_materials.unit_price` | `unit_price` | DECIMAL(12,2) | DECIMAL(12,2) | Direct mapping |
-| `inventory.inventory_id` | `inventory_id` | INT | INT | Direct mapping |
-| `inventory.quantity_on_hand` | `quantity_on_hand` | INT | INT | Direct mapping |
-| `orders.order_id` | `order_id` | INT | INT | Direct mapping |
+| `products_materials.reorder_level` | `reorder_level` | INTEGER | INTEGER | Direct mapping |
+| `products_materials.status` | `status` | VARCHAR(30) | VARCHAR(30) | Direct mapping |
+| `products_materials.updated_at` | `updated_at` | TIMESTAMP | TIMESTAMP | Direct mapping |
+| `inventory.inventory_id` | `inventory_id` | INTEGER | INTEGER | Direct mapping |
+| `inventory.product_id` | `product_id` | INTEGER | INTEGER | Direct mapping |
+| `inventory.quantity_on_hand` | `quantity_on_hand` | INTEGER | INTEGER | Direct mapping |
+| `inventory.reorder_level` | `reorder_level` | INTEGER | INTEGER | Direct mapping |
+| `inventory.last_updated` | `last_updated` | TIMESTAMP | TIMESTAMP | Direct mapping |
+| `orders.order_id` | `order_id` | INTEGER | INTEGER | Direct mapping |
+| `orders.customer_id` | `customer_id` | INTEGER | INTEGER | Direct mapping |
 | `orders.order_date` | `order_date` | DATE | DATE | Direct mapping |
-| `orders.total_amount` | `total_amount` | DECIMAL(12,2) | DECIMAL(12,2) | Direct mapping |
-| `order_items.order_item_id` | `order_item_id` | INT | INT | Direct mapping |
-| `order_items.quantity` | `quantity` | INT | INT | Direct mapping |
-| `stock_movements.movement_id` | `movement_id` | INT | INT | Direct mapping |
-| `stock_movements.movement_date` | `movement_date` | TIMESTAMP* | TIMESTAMP* | Direct mapping |
+| `orders.status` | `status` | VARCHAR(30) | VARCHAR(30) | Direct mapping |
+| `orders.total_amount` | `total_amount` | NUMERIC | NUMERIC | Direct mapping; preserve source precision |
+| `order_items.order_item_id` | `order_item_id` | INTEGER | INTEGER | Direct mapping |
+| `order_items.order_id` | `order_id` | INTEGER | INTEGER | Direct mapping |
+| `order_items.product_id` | `product_id` | INTEGER | INTEGER | Direct mapping |
+| `order_items.quantity` | `quantity` | NUMERIC | NUMERIC | Direct mapping; preserve source precision |
+| `order_items.unit_price` | `unit_price` | DECIMAL(12,2) | DECIMAL(12,2) | Direct mapping |
+| `stock_movements.movement_id` | `movement_id` | INTEGER | INTEGER | Direct mapping |
+| `stock_movements.product_id` | `product_id` | INTEGER | INTEGER | Direct mapping |
+| `stock_movements.movement_type` | `movement_type` | VARCHAR(30) | VARCHAR(30) | Direct mapping |
+| `stock_movements.quantity` | `quantity` | INTEGER | INTEGER | Direct mapping |
+| `stock_movements.movement_date` | `movement_date` | TIMESTAMP | TIMESTAMP | Direct mapping |
+| `stock_movements.reference_id` | `reference_id` | INTEGER | INTEGER | Direct mapping |
 
-The standardized column names must remain consistent throughout the extraction documentation, scripts, and output datasets. If a source column is renamed or its data type is converted, the mapping must be updated to identify the source field, standardized field, source type, target type, and mapping operation.
+The standardized column names must remain consistent throughout the extraction documentation, scripts, and output datasets. If a source column is renamed or its data type is converted, the mapping must be updated to identify the source field, standardized field, source type, target type, and mapping operation. This table follows the declared source schema in `db/schema.sql`; verify it against the deployed source catalog before a production extraction and version the contract after an approved schema change.
 
-**Note:** The data types in this table are based on the existing pipeline documentation and must be verified against the actual PostgreSQL schema and CSV output requirements. The table provides representative examples rather than a complete mapping of every column.
+**Precision note:** `orders.total_amount` and `order_items.quantity` are unconstrained PostgreSQL `NUMERIC` fields; do not narrow them to `DECIMAL(12,2)` or `INTEGER`. Stock movement and inventory quantities remain `INTEGER` as declared in the source schema.
 
 ### 6.4 Schema Consistency
 
@@ -400,9 +420,9 @@ The reviewer may instead pass `--decision REJECTED`. Approval rechecks required 
 | CSV output file validation | PASS |
 | **Overall Extraction** | **APPROVED** |
 
-The expected results above describe the conditions required for successful extraction. Actual validation results must be recorded after the extraction process runs. If any critical check fails or a non-critical warning requires investigation, the overall extraction decision must follow the rules defined in Section 7.5.
+The expected results above describe the conditions required for successful extraction; they are not a claim that a live or client-derived extraction passed. Actual validation and acceptance results must be read from that run's `acceptance.json` and restricted run log. If any critical check fails or a non-critical warning requires investigation, the overall decision must follow Section 7.5.
 
-The acceptance and handover rules described in this section will serve as implementation requirements for the extraction pipeline. The validation checks, decision handling, and handover procedures will be implemented and verified during development.
+The validation checks, decision handling, and handover procedures are implemented in the extraction, contract-validation, incremental-runner, and acceptance modules. Their current synthetic verification is documented in the project README and Data Load checkpoint; it does not establish client-data correctness or production acceptance.
 
 # 8. Common Extraction Problems and Mitigation
 
@@ -414,15 +434,15 @@ The extraction process may encounter technical problems when retrieving data fro
 |---|---|---|---|
 | Database Connection Failure | Incorrect database credentials, unavailable PostgreSQL server, or network connectivity problems. | The Python script cannot access the source database, preventing data extraction. | Verify the database connection settings, credentials, server availability, and network connection before rerunning the extraction. |
 | Missing Source Table or Column | A required table or column has been renamed, removed, or changed in the SmartStock database. | The extraction query may fail or retrieve incomplete data, preventing successful validation. | Validate the required tables and columns before extraction. Record the error and update the extraction script and documentation when an approved schema change occurs. |
-| Incorrect or Incomplete Incremental Extraction | The extraction window or date/timestamp field is configured incorrectly, or records are updated outside the selected extraction window. | Newly added or updated records may be omitted, resulting in incomplete data for the analytics pipeline. | Review the extraction window and applicable source date/timestamp fields. Compare extracted record counts with source query results and rerun the affected extraction when necessary. |
-| Duplicate Records in Extracted Data | The extraction query returns repeated records, or the extraction window overlaps with a previous run. | Duplicate records may affect record counts and cause inaccuracies in subsequent analysis if not identified. | Check primary key uniqueness during validation and review the extraction query and window configuration. Resolve the cause before approving the affected data. |
+| Incorrect or Incomplete Incremental Extraction | The prior hash state is missing/stale, a source primary key is unstable, or the source changes are not yet visible in the selected PostgreSQL snapshot. | New/changed rows or deletion tombstones may not be represented correctly in the emitted delta; changes absent from PostgreSQL are outside the extraction's visibility. | Verify the committed watermark and hash state, stable key contract, repeatable-read snapshot, and per-table scanned/emitted/deleted counts. If control state is damaged, stop incremental publication and perform an authorized baseline recovery; do not substitute a business-date filter because the source has no verified row-modified timestamp. |
+| Duplicate Records in Extracted Data | The source snapshot contains duplicate primary keys, or the incremental control-state/hash comparison is corrupted or inconsistent. | Duplicate keys can invalidate the batch contract; inconsistent state can misclassify changes or deletion tombstones. | Require primary-key uniqueness validation, verify the committed watermark and per-table scanned/emitted/deleted counts, and stop publication if control state is uncertain. Use an authorized full-baseline recovery; do not model this as overlapping date windows. |
 | CSV Output Generation Failure | The output directory is unavailable, the Python process lacks write permission, or an error occurs while writing the file. | One or more required CSV files may be missing, incomplete, or unreadable. | Verify the output directory and write permissions. Regenerate the affected files and confirm that they are readable before proceeding to the Transformation Stage. |
 | Data Type or Format Inconsistency | Source values do not match the documented schema, or date, timestamp, and numeric values are exported in inconsistent formats. | The extracted output may fail validation or cause parsing problems during the Transformation Stage. | Check source data types and CSV output formats. Record unexpected differences, review their effects, and resolve critical issues before approving the extraction. |
 | Extraction Interruption | The Python process stops unexpectedly, the database connection is lost, or the extraction encounters an unhandled error. | The extraction may stop before all required records are retrieved or output files are completed. | Record the error in the extraction log, verify which outputs are incomplete, and rerun the extraction after resolving the cause. Do not hand over incomplete data. |
 
 ## 8.2 Problem Handling and Recovery
 
-When an extraction problem occurs, the Python process should record the error and the affected source table or output file in the extraction log whenever possible. The team must determine whether the issue can be resolved by correcting the connection settings, reviewing the extraction query, adjusting the extraction window, or regenerating the output file.
+When an extraction problem occurs, the Python process should record the error and the affected source table or output file in the extraction log whenever possible. The team must determine whether the issue can be resolved by correcting the connection settings, reviewing the extraction query or primary-key/content-hash state, recovering the prior successful watermark, or regenerating the output file. Do not substitute a business-date cutoff for the implemented content comparison.
 
 After resolving the problem, the affected extraction must be repeated when necessary. The required validation checks must be performed again before the extracted data is approved for the Transformation Stage. Data affected by unresolved critical problems must not proceed to the next stage.
 
@@ -430,7 +450,7 @@ After resolving the problem, the affected extraction must be repeated when neces
 
 The expected output of the Extraction Stage is a set of CSV files containing the required data from the SmartStock PostgreSQL database, specifically from the `products_materials`, `inventory`, `orders`, `order_items`, and `stock_movements` tables.
 
-The extraction process will follow the documented daily incremental extraction method using Python and SQL queries. The extracted data will undergo validation to verify record completeness, required fields, primary key uniqueness, and consistency with the defined extraction window. Extraction metadata, validation results, and logs will also be maintained to support monitoring, troubleshooting, and recovery.
+The extraction process follows the daily content-hash method using Python and SQL queries. The extracted data undergoes validation of required fields, primary-key uniqueness, per-table scanned/emitted/deleted reconciliation, and the prior successful hash-state relationship; these checks do not prove that an external source delivered all changes. Extraction metadata, validation results, and logs support monitoring, troubleshooting, and recovery.
 
 Once the required validation checks are satisfied, the extracted CSV files, together with their metadata, validation results, and logs, will be prepared for handover to the Transformation Stage.
 

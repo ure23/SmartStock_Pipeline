@@ -1,6 +1,6 @@
-# SmartStock Pipeline — Stage 1 Extraction
+# SmartStock ETL Pipeline — Stages 1–3
 
-This repository implements the SmartStock Stage 1 extraction helpers, workbook adapters, five-table CSV exporters, contract validation, run metadata, a manual full-snapshot batch runner, and a daily content-hash incremental runner. The incremental runner reads a repeatable-read snapshot, emits only new/changed rows plus deletion tombstones, advances its database watermark only after validation/publication, and marks a batch ready for handover only after its run log succeeds. The daily schedule is configured separately; Stage 2 must consume only batches with a `handover_ready.json` marker.
+This repository implements the SmartStock extraction, transformation, and PostgreSQL warehouse-load stages, with separate documentation and commands for each. Stage 1 validates and exports a five-table source snapshot (daily content-hash deltas after the baseline); Stage 2 profiles and transforms only approved Stage 1 handovers into nine cumulative analytical datasets; Stage 3 validates and transactionally replaces the dedicated PostgreSQL warehouse snapshot. Stage 1 runs daily at 02:00 Asia/Manila. Stage 2 remains manually invoked; Stage 3 is manually run once for each complete Stage 2 package marked `APPROVED`. This repository does not claim client-data or production acceptance.
 
 ## PostgreSQL connection setup
 
@@ -213,3 +213,9 @@ uniquely named `smartstock_pipeline_test_*` database; it refuses remote hosts or
 other configured source databases. All fixture rows are synthetic. The test
 checks a five-table baseline, unchanged and changed deltas, deletion tombstones,
 contract headers, private output permissions, changed deltas held for review, review blocking and approval/rejection state transitions, retry after schema repair, failed-schema non-publication and watermark stability, run metadata, and handover-marker recovery. It does not read or export client rows.
+
+## BAT405 review presentation
+
+Open [Presentation/BAT405-Pipeline-Review.html](Documentation/Presentation/BAT405-Pipeline-Review.html) for a nine-slide walkthrough of the source-to-warehouse flow, declared warehouse relationships, verified synthetic tests, and remaining acceptance gates. Use the arrow keys or on-screen controls to navigate. The deck reports synthetic verification only; it does not claim client-data correctness, production operation, team approval, or formal acceptance.
+
+See [BAT405 Issue-to-Artifact Traceability](Documentation/Traceability/BAT405-Issue-Traceability.md) for the issue-to-file/commit/test evidence map. GitHub issue bodies #1–#28 now include retrospective acceptance criteria and crosswalk links; all remain closed, and original commit chronology is unchanged.

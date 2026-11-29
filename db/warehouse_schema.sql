@@ -10,6 +10,7 @@ CREATE TABLE IF NOT EXISTS pipeline_audit.load_runs (
     batch_id TEXT NOT NULL,
     transformation_run_id TEXT NOT NULL,
     manifest_sha256 CHAR(64) NOT NULL,
+    code_version TEXT NOT NULL DEFAULT 'unknown',
     status TEXT NOT NULL CHECK (status IN ('STARTED', 'SUCCESS', 'FAILED', 'SKIPPED_DUPLICATE')),
     started_at TIMESTAMPTZ NOT NULL,
     ended_at TIMESTAMPTZ,
@@ -18,24 +19,38 @@ CREATE TABLE IF NOT EXISTS pipeline_audit.load_runs (
     error_code TEXT,
     error_message TEXT
 );
+ALTER TABLE pipeline_audit.load_runs
+    ADD COLUMN IF NOT EXISTS code_version TEXT NOT NULL DEFAULT 'unknown';
 CREATE TABLE IF NOT EXISTS pipeline_audit.load_table_log (
     load_run_id TEXT NOT NULL REFERENCES pipeline_audit.load_runs(load_run_id) ON DELETE CASCADE,
     table_name TEXT NOT NULL,
     records_received BIGINT NOT NULL CHECK (records_received >= 0),
     records_loaded BIGINT NOT NULL CHECK (records_loaded >= 0),
+    records_rejected BIGINT NOT NULL DEFAULT 0 CHECK (records_rejected >= 0),
+    records_unprocessed BIGINT NOT NULL DEFAULT 0 CHECK (records_unprocessed >= 0),
+    records_rolled_back BIGINT NOT NULL DEFAULT 0 CHECK (records_rolled_back >= 0),
     records_inserted BIGINT NOT NULL CHECK (records_inserted >= 0),
     records_updated BIGINT NOT NULL CHECK (records_updated >= 0),
     records_deleted BIGINT NOT NULL CHECK (records_deleted >= 0),
     status TEXT NOT NULL CHECK (status IN ('SUCCESS', 'FAILED', 'SKIPPED_DUPLICATE')),
     PRIMARY KEY (load_run_id, table_name)
 );
+ALTER TABLE pipeline_audit.load_table_log
+    ADD COLUMN IF NOT EXISTS records_rejected BIGINT NOT NULL DEFAULT 0 CHECK (records_rejected >= 0),
+    ADD COLUMN IF NOT EXISTS records_unprocessed BIGINT NOT NULL DEFAULT 0 CHECK (records_unprocessed >= 0),
+    ADD COLUMN IF NOT EXISTS records_rolled_back BIGINT NOT NULL DEFAULT 0 CHECK (records_rolled_back >= 0);
 CREATE TABLE IF NOT EXISTS pipeline_audit.committed_batches (
     batch_id TEXT PRIMARY KEY,
     manifest_sha256 CHAR(64) NOT NULL,
     transformation_run_id TEXT NOT NULL,
     load_run_id TEXT NOT NULL UNIQUE REFERENCES pipeline_audit.load_runs(load_run_id),
-    committed_at TIMESTAMPTZ NOT NULL
+    committed_at TIMESTAMPTZ NOT NULL,
+    source_snapshot_created_at TIMESTAMPTZ,
+    transformation_created_at TIMESTAMPTZ
 );
+ALTER TABLE pipeline_audit.committed_batches
+    ADD COLUMN IF NOT EXISTS source_snapshot_created_at TIMESTAMPTZ,
+    ADD COLUMN IF NOT EXISTS transformation_created_at TIMESTAMPTZ;
 
 CREATE TABLE IF NOT EXISTS warehouse.dim_product (
     product_id INTEGER PRIMARY KEY,
@@ -53,7 +68,7 @@ CREATE TABLE IF NOT EXISTS warehouse.dim_order (
     customer_id INTEGER,
     order_date DATE NOT NULL,
     order_status TEXT NOT NULL,
-    reported_total_amount NUMERIC(12,2) CHECK (reported_total_amount >= 0),
+    reported_total_amount NUMERIC CHECK (reported_total_amount >= 0),
     batch_id TEXT NOT NULL,
     loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -63,7 +78,7 @@ CREATE TABLE IF NOT EXISTS warehouse.fact_order_item (
     product_id INTEGER NOT NULL REFERENCES warehouse.dim_product(product_id),
     order_date DATE NOT NULL,
     order_status TEXT NOT NULL,
-    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    quantity NUMERIC NOT NULL CHECK (quantity > 0),
     unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
     line_amount NUMERIC(12,2) NOT NULL CHECK (line_amount >= 0),
     batch_id TEXT NOT NULL,
@@ -94,7 +109,7 @@ CREATE TABLE IF NOT EXISTS warehouse.fact_stock_movement (
 CREATE TABLE IF NOT EXISTS warehouse.agg_monthly_product_demand (
     order_month CHAR(7) NOT NULL CHECK (order_month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
     product_id INTEGER NOT NULL REFERENCES warehouse.dim_product(product_id),
-    quantity_sold INTEGER NOT NULL CHECK (quantity_sold >= 0),
+    quantity_sold NUMERIC NOT NULL CHECK (quantity_sold >= 0),
     movement_class TEXT,
     batch_id TEXT NOT NULL,
     loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -103,7 +118,7 @@ CREATE TABLE IF NOT EXISTS warehouse.agg_monthly_product_demand (
 CREATE TABLE IF NOT EXISTS warehouse.agg_monthly_order_sales (
     order_month CHAR(7) PRIMARY KEY CHECK (order_month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
     order_count INTEGER NOT NULL CHECK (order_count >= 0),
-    sales_amount NUMERIC(12,2) NOT NULL CHECK (sales_amount >= 0),
+    sales_amount NUMERIC NOT NULL CHECK (sales_amount >= 0),
     batch_id TEXT NOT NULL,
     loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -124,6 +139,17 @@ CREATE TABLE IF NOT EXISTS warehouse.agg_annual_stock_in (
     loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (movement_year, product_id)
 );
+
+-- Preserve the owner-approved unconstrained source precision for order totals
+-- and ordered quantities when upgrading an earlier DECIMAL/INTEGER warehouse.
+ALTER TABLE warehouse.dim_order
+    ALTER COLUMN reported_total_amount TYPE NUMERIC USING reported_total_amount::NUMERIC;
+ALTER TABLE warehouse.fact_order_item
+    ALTER COLUMN quantity TYPE NUMERIC USING quantity::NUMERIC;
+ALTER TABLE warehouse.agg_monthly_product_demand
+    ALTER COLUMN quantity_sold TYPE NUMERIC USING quantity_sold::NUMERIC;
+ALTER TABLE warehouse.agg_monthly_order_sales
+    ALTER COLUMN sales_amount TYPE NUMERIC USING sales_amount::NUMERIC;
 
 CREATE INDEX IF NOT EXISTS fact_order_item_order_id_idx ON warehouse.fact_order_item(order_id);
 CREATE INDEX IF NOT EXISTS fact_order_item_product_id_idx ON warehouse.fact_order_item(product_id);

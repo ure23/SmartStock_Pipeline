@@ -3,11 +3,17 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import os
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, cast
+from unittest.mock import patch
 
-from smartstock_pipeline.load_pipeline import DATASETS, REQUIRED_COLUMNS, LoadError, validate_handover
+from smartstock_pipeline.load_pipeline import (
+    DATASETS, REQUIRED_COLUMNS, LoadError, _code_version, _validate_snapshot_order, validate_handover,
+)
 
 
 class LoadHandoverTests(unittest.TestCase):
@@ -21,6 +27,8 @@ class LoadHandoverTests(unittest.TestCase):
             "batch_id": "BATCH-test-001",
             "batch_window": "initial_baseline",
             "snapshot_type": "FULL_CUMULATIVE",
+            "source_snapshot_created_at": "2026-01-01T00:00:00Z",
+            "created_at": "2026-01-01T00:00:01Z",
             "status": "SUCCESS",
             "datasets": {},
         }
@@ -51,6 +59,26 @@ class LoadHandoverTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temp.cleanup()
 
+    def test_code_version_uses_explicit_deployment_identifier(self) -> None:
+        with patch.dict(os.environ, {"SMARTSTOCK_PIPELINE_CODE_VERSION": "release-test-7"}):
+            self.assertEqual(_code_version(), "release-test-7")
+
+    def test_snapshot_order_rejects_a_stale_transformation_watermark(self) -> None:
+        class Cursor:
+            def execute(self, *_args: object) -> "Cursor":
+                return self
+
+            def fetchone(self) -> tuple[datetime, datetime]:
+                watermark = datetime(2026, 1, 1, tzinfo=timezone.utc)
+                return watermark, watermark
+
+        manifest = {
+            "source_snapshot_created_at": "2026-01-02T00:00:00Z",
+            "created_at": "2025-12-31T23:00:00Z",
+        }
+        with self.assertRaisesRegex(LoadError, "timestamps do not advance"):
+            _validate_snapshot_order(cast(Any, Cursor()), manifest)
+
     def refresh_hash(self, dataset_name: str) -> None:
         entry = self.manifest["datasets"][dataset_name]
         path = self.root / entry["file"]
@@ -68,6 +96,28 @@ class LoadHandoverTests(unittest.TestCase):
         self.assertEqual(counts["dim_product"], 1)
         self.assertEqual(counts["dim_order"], 0)
         self.assertEqual(len(digest), 64)
+
+    def test_source_snapshot_timestamp_must_be_timezone_aware(self) -> None:
+        self.manifest["source_snapshot_created_at"] = "2026-01-01T00:00:00"
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        acceptance_path = self.root / "acceptance.json"
+        acceptance = json.loads(acceptance_path.read_text(encoding="utf-8"))
+        acceptance["manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        acceptance_path.write_text(json.dumps(acceptance), encoding="utf-8")
+        with self.assertRaisesRegex(LoadError, "source_snapshot_created_at.*timezone-aware"):
+            validate_handover(self.root)
+
+    def test_source_snapshot_timestamp_is_required(self) -> None:
+        del self.manifest["source_snapshot_created_at"]
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        acceptance_path = self.root / "acceptance.json"
+        acceptance = json.loads(acceptance_path.read_text(encoding="utf-8"))
+        acceptance["manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        acceptance_path.write_text(json.dumps(acceptance), encoding="utf-8")
+        with self.assertRaisesRegex(LoadError, "source_snapshot_created_at"):
+            validate_handover(self.root)
 
     def test_required_field_contract_covers_only_declared_dataset_columns(self) -> None:
         declared = {dataset.name: set(dataset.columns) for dataset in DATASETS}

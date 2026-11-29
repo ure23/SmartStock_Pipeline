@@ -57,6 +57,18 @@ def _json(path: Path) -> dict[str, Any]:
     return value
 
 
+def _normalize_aware_timestamp(value: Any, field: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise TransformationError(f"{field} must be a timezone-aware ISO-8601 timestamp")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise TransformationError(f"{field} must be a timezone-aware ISO-8601 timestamp") from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise TransformationError(f"{field} must be a timezone-aware ISO-8601 timestamp")
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def _secure_file(path: Path, *, mode: int = 0o600) -> None:
     try:
         info = path.lstat()
@@ -133,6 +145,9 @@ def _verify_handover(input_dir: Path) -> tuple[dict[str, Any], str]:
             or marker.get("acceptance_status") != "APPROVED"
             or marker.get("handover_status") != "APPROVED"):
         raise TransformationError("Stage 1 manifest, acceptance, and ready marker must match and be APPROVED")
+    manifest["source_snapshot_created_at"] = _normalize_aware_timestamp(
+        manifest.get("created_at"), "Stage 1 created_at"
+    )
     if not isinstance(manifest.get("extraction_window"), str) or not manifest["extraction_window"]:
         raise TransformationError("Stage 1 extraction_window is missing")
     verify_success_log(manifest.get("log_ref"), run_id)
@@ -327,20 +342,20 @@ def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, An
             reject("orders", row_id, "C-12", "negative recorded order total")
             continue
         order = {"order_id": int(row_id), "customer_id": customer_id, "order_date": order_date.isoformat(),
-                 "order_status": canonical, "reported_total_amount": amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if amount is not None else None}
+                 "order_status": canonical, "reported_total_amount": amount}
         order_rows[row_id] = order
         outputs["dim_order"].append(order)
         stats["records_accepted"]["orders"] += 1
         if canonical not in eligible:
             exclude("orders", row_id, f"orders_status:{canonical}", "B-05/B-06", "status is not configured as eligible for sales and demand metrics")
 
-    demand: dict[tuple[str, str], int] = defaultdict(int)
+    demand: dict[tuple[str, str], Decimal] = defaultdict(Decimal)
     demand_source_rows: Counter[tuple[str, str]] = Counter()
     monthly_sales: dict[str, dict[str, Any]] = {}
     for row_id, order in order_rows.items():
         if order["order_status"] in eligible and order["reported_total_amount"] is not None:
             month = order["order_date"][:7]
-            bucket = monthly_sales.setdefault(month, {"order_month": month, "order_count": 0, "sales_amount": Decimal("0.00")})
+            bucket = monthly_sales.setdefault(month, {"order_month": month, "order_count": 0, "sales_amount": Decimal("0")})
             bucket["order_count"] += 1
             bucket["sales_amount"] += order["reported_total_amount"]
         elif order["order_status"] in eligible:
@@ -352,13 +367,17 @@ def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, An
             reject("order_items", row_id, "C-06", "missing accepted order or product reference")
             continue
         try:
-            quantity = _integer(row.get("quantity"))
-            price = _dec(row.get("unit_price"))
+            quantity = _dec(row.get("quantity"))
         except InvalidOperation:
-            reject("order_items", row_id, "C-09", "invalid quantity or unit price")
+            reject("order_items", row_id, "C-08", "quantity must be finite numeric")
             continue
         if quantity is None or quantity <= 0:
-            reject("order_items", row_id, "C-08", "quantity must be a positive whole number")
+            reject("order_items", row_id, "C-08", "quantity must be positive")
+            continue
+        try:
+            price = _dec(row.get("unit_price"))
+        except InvalidOperation:
+            reject("order_items", row_id, "C-09", "unit price must be finite numeric")
             continue
         if price is None or price < 0:
             reject("order_items", row_id, "C-09", "unit price must be nonnegative")
@@ -441,9 +460,7 @@ def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, An
         classification = "FAST_MOVING" if quantity >= fast_threshold else "SLOW_MOVING"
         outputs["agg_monthly_product_demand"].append({"order_month": month, "product_id": int(product_id),
             "quantity_sold": quantity, "movement_class": classification})
-    outputs["agg_monthly_order_sales"] = [
-        {**row, "sales_amount": row["sales_amount"].quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)}
-        for _month, row in sorted(monthly_sales.items())]
+    outputs["agg_monthly_order_sales"] = [row for _month, row in sorted(monthly_sales.items())]
     outputs["agg_monthly_product_movement"] = [
         {"movement_month": month, "product_id": int(product_id), "quantity_in": vals["IN"], "quantity_out": vals["OUT"]}
         for (month, product_id), vals in sorted(movement_groups.items())]
@@ -493,11 +510,15 @@ def _profile(state: Mapping[str, Mapping[str, Mapping[str, str]]], config: Mappi
         "P-01": ("Whitespace", "\"  Glass  \""), "P-01b": ("Whitespace", "\" glass \""),
         "P-01c": ("Whitespace", "\" delivered \""), "P-01d": ("Whitespace", "\" RECEIPT \""),
         "P-02": ("Required text missing", "\"\""),
-        "P-03": ("Missing or negative price", "-150.00"), "P-04": ("Duplicate source key", "same key in two rows"),
-        "P-05": ("Missing or negative stock quantity", "-3"), "P-06a": ("Inventory orphan product", "unknown product key"),
+        "P-03": ("Missing or negative price", "-150.00"),
+        "P-03b": ("Invalid or negative product reorder level", "-1"),
+        "P-04": ("Duplicate source key", "same key in two rows"),
+        "P-05": ("Missing or negative stock quantity", "-3"),
+        "P-05b": ("Invalid or negative inventory reorder level", "-1"),
+        "P-06a": ("Inventory orphan product", "unknown product key"),
         "P-06b": ("Stock-movement orphan product", "unknown product key"), "P-07": ("Invalid date format", "31/31/2026"),
         "P-08": ("Missing or unmapped order status", "unknown-code"), "P-09": ("Missing or negative order total", "-100.00"),
-        "P-10": ("Nonpositive or fractional whole-unit quantity", "0 or 1.5"),
+        "P-10": ("Invalid or nonpositive quantity", "0 or -2"),
         "P-11": ("Missing or negative item price", "-20.00"), "P-12a": ("Order-item orphan order", "unknown order key"),
         "P-12b": ("Order-item orphan product", "unknown product key"),
         "P-13": ("Unmapped movement type", "unknown-code"), "P-14": ("Nonpositive movement quantity", "0"),
@@ -511,6 +532,9 @@ def _profile(state: Mapping[str, Mapping[str, Mapping[str, str]]], config: Mappi
     def invalid_nonnegative_numeric(row: Mapping[str, str], field: str) -> bool:
         value = numeric(row, field)
         return value is None or value < 0
+    def invalid_positive_numeric(row: Mapping[str, str], field: str) -> bool:
+        value = numeric(row, field)
+        return value is None or value <= 0
     def invalid_nonnegative_whole(row: Mapping[str, str], field: str, *, strictly_positive: bool = False) -> bool:
         value = whole(row, field)
         return value is None or (value <= 0 if strictly_positive else value < 0)
@@ -537,10 +561,16 @@ def _profile(state: Mapping[str, Mapping[str, Mapping[str, str]]], config: Mappi
             lambda r: not (r.get("product_name", "") or "").strip())
     finding("P-03", "products_materials", ("unit_price",), ("C-03", "S-03"),
             lambda r: invalid_nonnegative_numeric(r, "unit_price"))
+    finding("P-03b", "products_materials", ("reorder_level",), ("C-03", "S-02"),
+            lambda r: bool((r.get("reorder_level", "") or "").strip())
+            and invalid_nonnegative_whole(r, "reorder_level"))
     finding("P-04", "products_materials", ("product_id",), ("C-04",),
             lambda _r: False)  # Duplicate keys are rejected by Stage 1 before an approved handover.
     finding("P-05", "inventory", ("quantity_on_hand",), ("C-05", "S-02"),
             lambda r: invalid_nonnegative_whole(r, "quantity_on_hand"))
+    finding("P-05b", "inventory", ("reorder_level",), ("C-05", "S-02"),
+            lambda r: bool((r.get("reorder_level", "") or "").strip())
+            and invalid_nonnegative_whole(r, "reorder_level"))
     finding("P-06a", "inventory", ("product_id",), ("C-06",),
             lambda r: r.get("product_id", "") not in product_ids)
     finding("P-06b", "stock_movements", ("product_id",), ("C-06",),
@@ -552,7 +582,7 @@ def _profile(state: Mapping[str, Mapping[str, Mapping[str, str]]], config: Mappi
     finding("P-09", "orders", ("total_amount",), ("C-12", "S-03"),
             lambda r: invalid_nonnegative_numeric(r, "total_amount"))
     finding("P-10", "order_items", ("quantity",), ("C-08", "S-02"),
-            lambda r: invalid_nonnegative_whole(r, "quantity", strictly_positive=True))
+            lambda r: invalid_positive_numeric(r, "quantity"))
     finding("P-11", "order_items", ("unit_price",), ("C-09", "S-03"),
             lambda r: invalid_nonnegative_numeric(r, "unit_price"))
     finding("P-12a", "order_items", ("order_id",), ("C-06",),
@@ -621,7 +651,12 @@ def _validate_outputs(outputs: Mapping[str, list[dict[str, Any]]], stats: dict[s
                 if value is None:
                     continue
                 if field.endswith("_id") or field in {"quantity", "quantity_sold", "quantity_on_hand", "quantity_in", "quantity_out", "reorder_level", "order_count", "movement_year"}:
-                    if isinstance(value, bool) or not isinstance(value, int): format_error(name, field)
+                    decimal_quantity = ((name, field) in {("fact_order_item", "quantity"),
+                                                          ("agg_monthly_product_demand", "quantity_sold")})
+                    if decimal_quantity:
+                        if not isinstance(value, Decimal) or not value.is_finite(): format_error(name, field)
+                    elif isinstance(value, bool) or not isinstance(value, int):
+                        format_error(name, field)
                 elif field in {"unit_price", "line_amount", "reported_total_amount", "sales_amount"}:
                     if not isinstance(value, Decimal) or (isinstance(value, Decimal) and not value.is_finite()): format_error(name, field)
             if name == "dim_order":
@@ -646,7 +681,7 @@ def _validate_outputs(outputs: Mapping[str, list[dict[str, Any]]], stats: dict[s
     item_counts = stats["records_accepted"].get("order_items", 0)
     add("V-07", item_counts == len(outputs["fact_order_item"]), abs(item_counts - len(outputs["fact_order_item"])))
 
-    expected_demand: dict[tuple[str, int], int] = defaultdict(int)
+    expected_demand: dict[tuple[str, int], Decimal] = defaultdict(Decimal)
     for row in outputs["fact_order_item"]:
         if row["order_status"] in stats["eligible_sales_statuses"]:
             expected_demand[(row["order_date"][:7], row["product_id"])] += row["quantity"]
@@ -663,7 +698,7 @@ def _validate_outputs(outputs: Mapping[str, list[dict[str, Any]]], stats: dict[s
     for row in outputs["dim_order"]:
         if row["order_status"] in stats["eligible_sales_statuses"] and row["reported_total_amount"] is not None:
             eligible_orders[str(row["order_id"])] = (row["order_date"][:7], row["reported_total_amount"])
-    expected_sales: dict[str, list[Any]] = defaultdict(lambda: [0, Decimal("0.00")])
+    expected_sales: dict[str, list[Any]] = defaultdict(lambda: [0, Decimal("0")])
     for month, amount in eligible_orders.values():
         expected_sales[month][0] += 1
         expected_sales[month][1] += amount
@@ -700,8 +735,8 @@ def _validate_outputs(outputs: Mapping[str, list[dict[str, Any]]], stats: dict[s
             item_totals[str(row["order_id"])] += row["line_amount"]
     order_discrepancies = []
     for order_id, (_month, reported) in eligible_orders.items():
-        line_total = item_totals.get(order_id, Decimal("0.00")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        if reported.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) != line_total:
+        line_total = item_totals.get(order_id, Decimal("0.00"))
+        if reported != line_total:
             order_discrepancies.append({"order_id": order_id, "reported_total": reported, "line_total": line_total,
                                         "difference": reported - line_total})
     difference_total = sum((entry["difference"] for entry in order_discrepancies), Decimal("0.00"))
@@ -945,6 +980,7 @@ def _execute_transformation(input_dir: str | Path, output_dir: str | Path, confi
         run_record = {"run_id": run_id, "attempt_id": run_id, "idempotency_key": idempotency_key,
             "parent_run_id": manifest["pipeline_run_id"], "batch_id": batch_id,
             "extraction_window": window, "snapshot_type": "FULL_CUMULATIVE",
+            "source_snapshot_created_at": manifest["source_snapshot_created_at"],
             "started_at": started.isoformat(),
             "ended_at": ended.isoformat(), "duration_seconds": round((ended - started).total_seconds(), 6), "status": loader_status,
             "stage2_acceptance_status": status, "datasets": loader_datasets,

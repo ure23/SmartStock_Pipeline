@@ -1,0 +1,110 @@
+-- Stage 3 analytical warehouse targets (issue #15).
+-- Apply explicitly to the dedicated SmartStock Pipeline database.
+CREATE SCHEMA IF NOT EXISTS warehouse;
+CREATE SCHEMA IF NOT EXISTS pipeline_audit;
+
+CREATE TABLE IF NOT EXISTS warehouse.dim_product (
+    product_id INTEGER PRIMARY KEY,
+    product_name TEXT NOT NULL CHECK (btrim(product_name) <> ''),
+    category TEXT,
+    unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
+    reorder_level INTEGER CHECK (reorder_level >= 0),
+    product_status TEXT,
+    updated_at TIMESTAMP WITHOUT TIME ZONE,
+    batch_id TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS warehouse.dim_order (
+    order_id INTEGER PRIMARY KEY,
+    customer_id INTEGER,
+    order_date DATE NOT NULL,
+    order_status TEXT NOT NULL,
+    reported_total_amount NUMERIC(12,2) CHECK (reported_total_amount >= 0),
+    batch_id TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS warehouse.fact_order_item (
+    order_item_id INTEGER PRIMARY KEY,
+    order_id INTEGER NOT NULL REFERENCES warehouse.dim_order(order_id),
+    product_id INTEGER NOT NULL REFERENCES warehouse.dim_product(product_id),
+    order_date DATE NOT NULL,
+    order_status TEXT NOT NULL,
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    unit_price NUMERIC(12,2) NOT NULL CHECK (unit_price >= 0),
+    line_amount NUMERIC(12,2) NOT NULL CHECK (line_amount >= 0),
+    batch_id TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS warehouse.fact_inventory_snapshot (
+    inventory_id INTEGER PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES warehouse.dim_product(product_id),
+    quantity_on_hand INTEGER NOT NULL CHECK (quantity_on_hand >= 0),
+    reorder_level INTEGER CHECK (reorder_level >= 0),
+    last_updated TIMESTAMP WITHOUT TIME ZONE,
+    stock_level TEXT,
+    batch_id TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS warehouse.fact_stock_movement (
+    movement_id INTEGER PRIMARY KEY,
+    product_id INTEGER NOT NULL REFERENCES warehouse.dim_product(product_id),
+    movement_date TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    movement_month CHAR(7) NOT NULL CHECK (movement_month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
+    movement_year INTEGER NOT NULL,
+    movement_direction TEXT NOT NULL CHECK (movement_direction IN ('IN', 'OUT')),
+    quantity INTEGER NOT NULL CHECK (quantity > 0),
+    reference_id INTEGER,
+    batch_id TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS warehouse.agg_monthly_product_demand (
+    order_month CHAR(7) NOT NULL CHECK (order_month ~ '^\\d{4}-(0[1-9]|1[0-2])$'),
+    product_id INTEGER NOT NULL REFERENCES warehouse.dim_product(product_id),
+    quantity_sold INTEGER NOT NULL CHECK (quantity_sold >= 0),
+    movement_class TEXT,
+    batch_id TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (order_month, product_id)
+);
+CREATE TABLE IF NOT EXISTS warehouse.agg_monthly_order_sales (
+    order_month CHAR(7) PRIMARY KEY CHECK (order_month ~ '^\\d{4}-(0[1-9]|1[0-2])$'),
+    order_count INTEGER NOT NULL CHECK (order_count >= 0),
+    sales_amount NUMERIC(12,2) NOT NULL CHECK (sales_amount >= 0),
+    batch_id TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE IF NOT EXISTS warehouse.agg_monthly_product_movement (
+    movement_month CHAR(7) NOT NULL CHECK (movement_month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
+    product_id INTEGER NOT NULL REFERENCES warehouse.dim_product(product_id),
+    quantity_in INTEGER NOT NULL CHECK (quantity_in >= 0),
+    quantity_out INTEGER NOT NULL CHECK (quantity_out >= 0),
+    batch_id TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (movement_month, product_id)
+);
+CREATE TABLE IF NOT EXISTS warehouse.agg_annual_stock_in (
+    movement_year INTEGER NOT NULL,
+    product_id INTEGER NOT NULL REFERENCES warehouse.dim_product(product_id),
+    quantity_in INTEGER NOT NULL CHECK (quantity_in >= 0),
+    batch_id TEXT NOT NULL,
+    loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (movement_year, product_id)
+);
+
+CREATE INDEX IF NOT EXISTS fact_order_item_order_id_idx ON warehouse.fact_order_item(order_id);
+CREATE INDEX IF NOT EXISTS fact_order_item_product_id_idx ON warehouse.fact_order_item(product_id);
+CREATE INDEX IF NOT EXISTS fact_order_item_order_date_idx ON warehouse.fact_order_item(order_date);
+CREATE INDEX IF NOT EXISTS fact_inventory_snapshot_product_id_idx ON warehouse.fact_inventory_snapshot(product_id);
+CREATE INDEX IF NOT EXISTS fact_stock_movement_product_date_idx ON warehouse.fact_stock_movement(product_id, movement_date);
+CREATE INDEX IF NOT EXISTS agg_monthly_product_demand_product_idx ON warehouse.agg_monthly_product_demand(product_id);
+CREATE INDEX IF NOT EXISTS agg_monthly_product_movement_product_idx ON warehouse.agg_monthly_product_movement(product_id);
+CREATE INDEX IF NOT EXISTS agg_annual_stock_in_product_idx ON warehouse.agg_annual_stock_in(product_id);
+CREATE INDEX IF NOT EXISTS dim_product_batch_id_idx ON warehouse.dim_product(batch_id);
+CREATE INDEX IF NOT EXISTS dim_order_batch_id_idx ON warehouse.dim_order(batch_id);
+CREATE INDEX IF NOT EXISTS fact_order_item_batch_id_idx ON warehouse.fact_order_item(batch_id);
+CREATE INDEX IF NOT EXISTS fact_inventory_snapshot_batch_id_idx ON warehouse.fact_inventory_snapshot(batch_id);
+CREATE INDEX IF NOT EXISTS fact_stock_movement_batch_id_idx ON warehouse.fact_stock_movement(batch_id);
+CREATE INDEX IF NOT EXISTS agg_monthly_product_demand_batch_id_idx ON warehouse.agg_monthly_product_demand(batch_id);
+CREATE INDEX IF NOT EXISTS agg_monthly_order_sales_batch_id_idx ON warehouse.agg_monthly_order_sales(batch_id);
+CREATE INDEX IF NOT EXISTS agg_monthly_product_movement_batch_id_idx ON warehouse.agg_monthly_product_movement(batch_id);
+CREATE INDEX IF NOT EXISTS agg_annual_stock_in_batch_id_idx ON warehouse.agg_annual_stock_in(batch_id);

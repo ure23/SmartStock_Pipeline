@@ -1,0 +1,339 @@
+import csv
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+from smartstock_pipeline.transform import (
+    OUTPUT_HEADERS,
+    TransformationError,
+    _load_config,
+    _apply_package,
+    _profile,
+    _transform,
+    _validate_outputs,
+    run_transformation,
+)
+from smartstock_pipeline.validate_contract import CONTRACTS
+
+
+class TransformUnitTests(unittest.TestCase):
+    def _write_csv(self, path, headers, rows):
+        with path.open("w", encoding="utf-8", newline="") as target:
+            writer = csv.writer(target, lineterminator="\n")
+            writer.writerow(headers)
+            writer.writerows(rows)
+        os.chmod(path, 0o600)
+
+    def setUp(self):
+        self.config = {
+            "reporting_timezone": "Asia/Manila",
+            "source_timezone": "Asia/Manila",
+            "order_status_map": {"delivered": "DELIVERED", "processing": "PROCESSING", "cancelled": "CANCELLED"},
+            "eligible_sales_statuses": ["DELIVERED"],
+            "movement_type_map": {"in": "IN", "out": "OUT"},
+            "rejection_threshold": 0.1,
+            "fast_moving_min_monthly_quantity": 5,
+        }
+        self.state = {table: {} for table in CONTRACTS}
+        self.state["products_materials"]["1"] = {
+            "product_id": "1", "product_name": "  Clear Glass ", "category": " glass ",
+            "unit_price": "10.00", "reorder_level": "2", "status": "active", "updated_at": "2026-01-01 09:00:00"
+        }
+        self.state["orders"]["10"] = {"order_id": "10", "customer_id": "8", "order_date": "2026-01-05",
+            "status": "delivered", "total_amount": "20.125"}
+        self.state["orders"]["11"] = {"order_id": "11", "customer_id": "8", "order_date": "2026-01-06",
+            "status": "cancelled", "total_amount": "999.00"}
+        self.state["order_items"]["100"] = {"order_item_id": "100", "order_id": "10", "product_id": "1", "quantity": "2", "unit_price": "10.005"}
+        self.state["order_items"]["101"] = {"order_item_id": "101", "order_id": "11", "product_id": "1", "quantity": "99", "unit_price": "10"}
+        self.state["inventory"]["5"] = {"inventory_id": "5", "product_id": "1", "quantity_on_hand": "2", "reorder_level": "2", "last_updated": "2026-01-08 12:00:00"}
+        self.state["stock_movements"]["7"] = {"movement_id": "7", "product_id": "1", "movement_type": "in", "quantity": "3", "movement_date": "2026-01-10 09:00:00", "reference_id": ""}
+
+    def test_config_refuses_unapproved_business_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps({"reporting_timezone": "Asia/Manila"}))
+            os.chmod(path, 0o600)
+            with self.assertRaises(TransformationError):
+                _load_config(path)
+
+    def test_transform_outputs_and_reconciles_business_metrics(self):
+        outputs, stats, quarantine = _transform(self.state, self.config)
+        self.assertEqual(len(quarantine), 0)
+        self.assertEqual(outputs["dim_product"][0]["product_name"], "Clear Glass")
+        self.assertEqual(outputs["fact_order_item"][0]["line_amount"].as_tuple().exponent, -2)
+        self.assertEqual(outputs["agg_monthly_order_sales"][0]["order_count"], 1)
+        self.assertEqual(outputs["agg_monthly_order_sales"][0]["sales_amount"].__str__(), "20.13")
+        self.assertEqual(outputs["agg_monthly_product_demand"][0]["quantity_sold"], 2)
+        self.assertEqual(outputs["agg_monthly_product_demand"][0]["movement_class"], "SLOW_MOVING")
+        self.assertEqual(outputs["fact_inventory_snapshot"][0]["stock_level"], "LOW_STOCK")
+        self.assertEqual(outputs["agg_annual_stock_in"][0]["quantity_in"], 3)
+        self.assertEqual(stats["records_excluded"]["orders_status:CANCELLED"], 1)
+        self.assertEqual(len(stats["exclusion_audit"]), 2)
+        self.assertEqual(set(outputs), set(OUTPUT_HEADERS))
+
+    def test_validation_suite_covers_integrity_types_aggregates_exclusions_and_order_lines(self):
+        outputs, stats, quarantine = _transform(self.state, self.config)
+        stats.update({"batch_input_rows": stats["records_read"],
+                      "batch_rejected_rows": sum(stats["records_rejected"].values()),
+                      "rejection_threshold": self.config["rejection_threshold"]})
+        checks = {item["check_id"]: item for item in _validate_outputs(outputs, stats)}
+        self.assertTrue({"V-02:dim_product", "V-04", "V-05", "V-08", "V-09", "V-11"} <= set(checks))
+        self.assertEqual(checks["V-04"]["result"], "PASS")
+        self.assertEqual(checks["V-05"]["result"], "PASS")
+        self.assertEqual(checks["V-08"]["result"], "PASS")
+        self.assertEqual(checks["V-09"]["result"], "PASS")
+        self.assertEqual(checks["V-11"]["result"], "FAIL")
+        self.assertEqual(checks["V-11"]["discrepancy_count"], 1)
+
+        outputs["fact_order_item"][0]["product_id"] = 999
+        outputs["agg_monthly_product_demand"][0]["quantity_sold"] = "2"
+        outputs["agg_monthly_order_sales"][0]["sales_amount"] += 1
+        checks = {item["check_id"]: item for item in _validate_outputs(outputs, stats)}
+        self.assertEqual(checks["V-04"]["result"], "FAIL")
+        self.assertEqual(checks["V-05"]["result"], "FAIL")
+        self.assertEqual(checks["V-08"]["result"], "FAIL")
+
+    def test_profile_reports_rule_linked_aggregate_counts_without_source_samples(self):
+        profile = _profile(self.state, self.config)
+        findings = {item["issue_id"]: item for item in profile["findings"]}
+        self.assertEqual(findings["P-01"]["affected_count"], 1)
+        self.assertEqual(findings["P-01"]["affected_percent"], 100.0)
+        self.assertEqual(findings["P-04"]["affected_count"], 0)
+        self.assertTrue(all(item["sample_is_synthetic"] for item in profile["findings"]))
+        serialized = json.dumps(profile)
+        self.assertNotIn("Clear Glass", serialized)
+
+    def test_incremental_merge_classifies_inserts_updates_replays_and_deletions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp)
+            row = ["1", "Glass", "", "10.00", "2", "active", "2026-01-01 09:00:00"]
+            updated = ["2", "Updated Glass", "", "11.00", "2", "active", "2026-01-02 09:00:00"]
+            inserted = ["3", "New Glass", "", "12.00", "2", "active", "2026-01-03 09:00:00"]
+            for table in CONTRACTS:
+                self._write_csv(source / f"{table}.csv", CONTRACTS[table].headers,
+                                [row, updated, inserted] if table == "products_materials" else [])
+            (source / "deletions.csv").write_text("table_name,record_id\nproducts_materials,9\n", encoding="utf-8")
+            os.chmod(source / "deletions.csv", 0o600)
+            prior = {table: {} for table in CONTRACTS}
+            prior["products_materials"]["1"] = {key: value for key, value in zip(CONTRACTS["products_materials"].headers, row)}
+            prior["products_materials"]["2"] = {key: value for key, value in zip(CONTRACTS["products_materials"].headers, ["2", "Old Glass", "", "11.00", "2", "active", "2026-01-01 09:00:00"])}
+            prior["products_materials"]["9"] = {"product_id": "9"}
+            candidate, counts, changes, removed = _apply_package(source, "content_changes_since:parent", prior)
+            self.assertEqual(counts["products_materials"], 3)
+            self.assertEqual(changes["products_materials"]["1"], "unchanged_replay")
+            self.assertEqual(changes["products_materials"]["2"], "update")
+            self.assertEqual(changes["products_materials"]["3"], "insert")
+            self.assertEqual(removed["products_materials"], 1)
+            self.assertNotIn("9", candidate["products_materials"])
+            self.assertEqual(candidate["products_materials"]["2"]["product_name"], "Updated Glass")
+
+            self._write_csv(source / "products_materials.csv", CONTRACTS["products_materials"].headers,
+                            [row, row])
+            with self.assertRaises(TransformationError):
+                _apply_package(source, "content_changes_since:parent", prior)
+
+    def test_invalid_rows_are_quarantined_and_unmapped_types_not_guessed(self):
+        self.state["stock_movements"]["8"] = {"movement_id": "8", "product_id": "1", "movement_type": "transfer", "quantity": "4", "movement_date": "2026-01-10 09:00:00", "reference_id": ""}
+        self.state["orders"]["12"] = {"order_id": "12", "customer_id": "8", "order_date": "2026-01-09", "status": "mystery", "total_amount": "5"}
+        _outputs, stats, quarantine = _transform(self.state, self.config)
+        self.assertEqual(stats["records_rejected"]["stock_movements"], 1)
+        self.assertEqual(stats["records_rejected"]["orders"], 1)
+        self.assertEqual({row["rule_id"] for row in quarantine}, {"S-05", "C-07"})
+        self.assertNotIn("mystery", json.dumps(quarantine))
+
+
+class TransformPackageTests(unittest.TestCase):
+    def _write_csv(self, path, headers, rows):
+        with path.open("w", encoding="utf-8", newline="") as target:
+            writer = csv.writer(target, lineterminator="\n")
+            writer.writerow(headers)
+            writer.writerows(rows)
+        os.chmod(path, 0o600)
+
+    def _make_handover(self, root, name, run_id, window, files):
+        handover = root / name
+        handover.mkdir(mode=0o700)
+        for table in CONTRACTS:
+            self._write_csv(handover / f"{table}.csv", CONTRACTS[table].headers, files.get(table, []))
+        if window != "full_snapshot":
+            tombstones = handover / "deletions.csv"
+            tombstones.write_text("table_name,record_id\n", encoding="utf-8")
+            os.chmod(tombstones, 0o600)
+        log_dir = root / "logs"
+        log_dir.mkdir(mode=0o700, exist_ok=True)
+        log_path = log_dir / f"{run_id}.json"
+        log_path.write_text(json.dumps({"pipeline_run_id": run_id, "extraction_status": "SUCCESS",
+            "validation_result": "PASS", "acceptance_status": "APPROVED"}))
+        os.chmod(log_path, 0o600)
+        counts = {table: len(files.get(table, [])) for table in CONTRACTS}
+        manifest = {"pipeline_run_id": run_id, "extraction_window": window, "validation_result": "PASS",
+                    "acceptance_status": "APPROVED", "log_ref": str(log_path), "extracted_row_counts": counts}
+        payloads = (("extraction_metadata.json", manifest),
+                    ("acceptance.json", {"pipeline_run_id": run_id, "acceptance_status": "APPROVED"}),
+                    ("handover_ready.json", {"pipeline_run_id": run_id, "acceptance_status": "APPROVED", "handover_status": "APPROVED"}))
+        for filename, payload in payloads:
+            path = handover / filename
+            path.write_text(json.dumps(payload))
+            os.chmod(path, 0o600)
+        return handover
+
+    def test_full_snapshot_package_publishes_approved_outputs_and_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            handover = root / "input"
+            handover.mkdir(mode=0o700)
+            files = {
+                "products_materials": [["1", "Glass", "", "10.00", "2", "active", "2026-01-01 09:00:00"]],
+                "inventory": [],
+                "orders": [["1", "", "2026-01-05", "delivered", "10.00"]],
+                "order_items": [["1", "1", "1", "1", "10.00"]],
+                "stock_movements": [],
+            }
+            for table, rows in files.items():
+                self._write_csv(handover / f"{table}.csv", CONTRACTS[table].headers, rows)
+            run_id = "RUN-test-1"
+            log_dir = root / "logs"
+            log_dir.mkdir(mode=0o700)
+            log_path = log_dir / "extract.json"
+            log_path.write_text(json.dumps({"pipeline_run_id": run_id, "extraction_status": "SUCCESS",
+                "validation_result": "PASS", "acceptance_status": "APPROVED"}))
+            os.chmod(log_path, 0o600)
+            manifest = {"pipeline_run_id": run_id, "extraction_window": "full_snapshot", "validation_result": "PASS",
+                        "acceptance_status": "APPROVED", "log_ref": str(log_path),
+                        "extracted_row_counts": {k: len(v) for k, v in files.items()}}
+            acceptance = {"pipeline_run_id": run_id, "acceptance_status": "APPROVED"}
+            marker = {"pipeline_run_id": run_id, "acceptance_status": "APPROVED", "handover_status": "APPROVED"}
+            for name, payload in (("extraction_metadata.json", manifest), ("acceptance.json", acceptance), ("handover_ready.json", marker)):
+                path = handover / name; path.write_text(json.dumps(payload)); os.chmod(path, 0o600)
+            config_path = root / "config.json"
+            config = {"reporting_timezone": "Asia/Manila", "source_timezone": "Asia/Manila",
+                      "order_status_map": {"delivered": "DELIVERED"}, "eligible_sales_statuses": ["DELIVERED"],
+                      "movement_type_map": {}, "rejection_threshold": 0.1}
+            config_path.write_text(json.dumps(config)); os.chmod(config_path, 0o600)
+            state_dir, output = root / "state", root / "output"
+            result = run_transformation(handover, output, config_path, state_dir)
+            self.assertEqual(result["status"], "APPROVED", (output / "validation_report.json").read_text())
+            self.assertTrue((output / "handover_ready.json").is_file())
+            self.assertTrue((state_dir / "reference_state.json").is_file())
+            self.assertEqual(stat_mode(output), 0o700)
+            self.assertEqual(stat_mode(output / "fact_order_item.csv"), 0o600)
+            manifest = json.loads((output / "manifest.json").read_text())
+            check_ids = {item["check_id"] for item in manifest["validation_results"]}
+            self.assertTrue({"V-04", "V-05", "V-08", "V-09", "V-11"} <= check_ids)
+            self.assertEqual(manifest["batch_id"], run_id)
+            self.assertEqual(manifest["attempt_id"], result["run_id"])
+            self.assertTrue(manifest["idempotency_key"])
+            with (output / "quarantine.csv").open(newline="") as source:
+                quarantine = list(csv.DictReader(source))
+            self.assertEqual(quarantine, [])
+            self.assertEqual(json.loads((output / "exclusion_audit.json").read_text()), [])
+            with (output / "agg_monthly_order_sales.csv").open(newline="") as source:
+                rows = list(csv.DictReader(source))
+            self.assertEqual(rows[0]["sales_amount"], "10.00")
+            retry_output = root / "retry-output"
+            retry = run_transformation(handover, retry_output, config_path, state_dir)
+            retry_manifest = json.loads((retry_output / "manifest.json").read_text())
+            self.assertEqual(retry["status"], "APPROVED")
+            self.assertNotEqual(retry_manifest["attempt_id"], manifest["attempt_id"])
+            self.assertEqual(retry_manifest["idempotency_key"], manifest["idempotency_key"])
+            for name in OUTPUT_HEADERS:
+                self.assertEqual(
+                    retry_manifest["output_manifest"][f"{name}.csv"]["sha256"],
+                    manifest["output_manifest"][f"{name}.csv"]["sha256"],
+                )
+
+    def test_bad_marker_fails_before_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "input"; source.mkdir(mode=0o700)
+            # Minimal corrupt package must be rejected before CSV processing.
+            for name, payload in (("extraction_metadata.json", {"pipeline_run_id": "a", "validation_result": "PASS", "acceptance_status": "APPROVED", "extraction_window": "full_snapshot"}),
+                                  ("acceptance.json", {"pipeline_run_id": "a", "acceptance_status": "APPROVED"}),
+                                  ("handover_ready.json", {"pipeline_run_id": "b", "acceptance_status": "APPROVED", "handover_status": "APPROVED"})):
+                path = source / name; path.write_text(json.dumps(payload)); os.chmod(path, 0o600)
+            config = Path(tmp) / "config.json"; config.write_text(json.dumps(self_config())); os.chmod(config, 0o600)
+            with self.assertRaises(TransformationError):
+                run_transformation(source, Path(tmp) / "out", config, Path(tmp) / "state")
+            self.assertFalse((Path(tmp) / "out").exists())
+
+    def test_incremental_approved_update_and_unchanged_replay_are_reconciled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(self_config()))
+            os.chmod(config_path, 0o600)
+            baseline_files = {
+                "products_materials": [["1", "Glass", "", "10.00", "2", "active", "2026-01-01 09:00:00"]],
+                "orders": [["1", "", "2026-01-05", "delivered", "10.00"]],
+                "order_items": [["1", "1", "1", "1", "10.00"]],
+            }
+            baseline = self._make_handover(root, "baseline", "RUN-BASE", "full_snapshot", baseline_files)
+            state_dir = root / "state"
+            first = run_transformation(baseline, root / "baseline-out", config_path, state_dir)
+            self.assertEqual(first["status"], "APPROVED")
+
+            updated_product = ["1", "Glass Updated", "", "10.00", "2", "active", "2026-01-02 09:00:00"]
+            delta = self._make_handover(root, "delta", "RUN-DELTA", "content_changes_since:RUN-BASE",
+                                        {"products_materials": [updated_product]})
+            updated = run_transformation(delta, root / "delta-out", config_path, state_dir)
+            self.assertEqual(updated["status"], "APPROVED")
+            delta_manifest = json.loads((root / "delta-out" / "manifest.json").read_text())
+            product_check = next(check for check in delta_manifest["validation_results"]
+                                 if check["check_id"] == "V-01:products_materials")
+            self.assertEqual(product_check["accepted_insert_or_update_rows"], 1)
+            self.assertEqual(product_check["accepted_unchanged_replay_rows"], 0)
+            with (root / "delta-out" / "dim_product.csv").open(newline="") as source:
+                self.assertEqual(next(csv.DictReader(source))["product_name"], "Glass Updated")
+            with self.assertRaises(TransformationError):
+                run_transformation(delta, root / "delta-replay-out", config_path, state_dir)
+            self.assertFalse((root / "delta-replay-out").exists())
+
+            replay = self._make_handover(root, "replay", "RUN-REPLAY", "content_changes_since:RUN-DELTA",
+                                         {"products_materials": [updated_product]})
+            replay_result = run_transformation(replay, root / "replay-out", config_path, state_dir)
+            self.assertEqual(replay_result["status"], "APPROVED")
+            replay_manifest = json.loads((root / "replay-out" / "manifest.json").read_text())
+            replay_check = next(check for check in replay_manifest["validation_results"]
+                                if check["check_id"] == "V-01:products_materials")
+            self.assertEqual(replay_check["accepted_unchanged_replay_rows"], 1)
+
+    def test_quarantine_rows_include_batch_run_and_rule_lineage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(self_config()))
+            os.chmod(config_path, 0o600)
+            files = {
+                "products_materials": [["1", "Glass", "", "10.00", "2", "active", "2026-01-01 09:00:00"]],
+                "orders": [["1", "", "2026-01-05", "mystery", "10.00"]],
+            }
+            handover = self._make_handover(root, "bad-row", "RUN-QUARANTINE", "full_snapshot", files)
+            output = root / "output"
+            result = run_transformation(handover, output, config_path, root / "state")
+            self.assertEqual(result["status"], "MANUAL REVIEW")
+            self.assertFalse((output / "handover_ready.json").exists())
+            with (output / "quarantine.csv").open(newline="") as source:
+                rows = list(csv.DictReader(source))
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["run_id"], result["run_id"])
+            self.assertEqual(rows[0]["parent_run_id"], "RUN-QUARANTINE")
+            self.assertEqual(rows[0]["batch_id"], "RUN-QUARANTINE")
+            self.assertEqual(rows[0]["rule_id"], "C-07")
+            self.assertTrue(rows[0]["rejected_at"])
+            validation = json.loads((output / "validation_report.json").read_text())
+            self.assertEqual(next(c for c in validation["checks"] if c["check_id"] == "V-09")["result"], "PASS")
+
+
+def self_config():
+    return {"reporting_timezone": "Asia/Manila", "source_timezone": "Asia/Manila",
+            "order_status_map": {"delivered": "DELIVERED"}, "eligible_sales_statuses": ["DELIVERED"],
+            "movement_type_map": {}, "rejection_threshold": 0.1}
+
+
+def stat_mode(path):
+    return path.stat().st_mode & 0o777
+
+
+if __name__ == "__main__":
+    unittest.main()

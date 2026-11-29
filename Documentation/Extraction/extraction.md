@@ -171,6 +171,27 @@ The `stock_movements` table contains records of changes in product/material stoc
 | `orders → order_items` | One order can contain many order item records through `order_items.order_id`. |
 | `products_materials → stock_movements` | One product/material can have many stock movement records through `stock_movements.product_id`. |
 
+## Unified extraction and transformation CLI
+
+The stages have separate commands; the explicit `run` command provides an optional, acceptance-gated handoff from extraction to transformation. It does not change the scheduled runner, which continues to stop after Stage 1.
+
+```sh
+# Stage 1 only
+python -m smartstock_pipeline extract \
+  --mode incremental \
+  --output-dir /secure/path/to/new-stage1-batch
+
+# Run Stage 1, then Stage 2 only if Stage 1 publishes an approved handover
+python -m smartstock_pipeline run \
+  --mode incremental \
+  --output-dir /secure/path/to/new-stage1-batch \
+  --transform-output-dir /secure/path/to/new-stage2-output \
+  --config /secure/path/to/approved-stage2-config.json \
+  --state-dir /secure/path/to/stage2-reference-state
+```
+
+Use `--mode full-snapshot` to invoke the full-snapshot Stage 1 runner instead. The output directory for each stage must be new. The combined command checks that the Stage 1 manifest, acceptance record, and ready marker agree on the same `APPROVED` run ID before invoking Stage 2; `MANUAL REVIEW` and rejected batches remain held, with exit code 2. Runtime errors return exit code 1. Stage 2 still validates the package and its required successful Stage 1 log independently. No approval is synthesized, and Stage 2 business rules must be supplied in the owner-only configuration file.
+
 ## 3. Extraction Validation and Data Quality Checks
 
 The extraction validation checks are used to verify that the required SmartStock data was successfully accessed, retrieved, and prepared for the succeeding Transformation Stage. The checks focus only on the extraction process and do not include data cleaning, standardization, or business transformations.

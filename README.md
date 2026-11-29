@@ -110,7 +110,7 @@ The separately available one-shot full-snapshot runner remains:
 python -m smartstock_pipeline.run_pipeline --output-dir /secure/path/snapshot-YYYYMMDD
 ```
 
-The destination must be new. The runner creates a private sibling staging directory, exports all five CSVs, validates CSV contracts/relationships plus the live PostgreSQL schema and aggregate source counts, then atomically renames the complete directory into place. If extraction, validation, or logging fails, it removes the staged batch and publishes no partial output. This command is useful for a full snapshot, but does not update incremental hash state.
+The destination must be new. The runner creates a private sibling staging directory, exports all five CSVs, validates CSV contracts/relationships plus the live PostgreSQL schema and aggregate source counts, then atomically publishes the complete directory. The package includes `extraction_metadata.json` and `acceptance.json`; `handover_ready.json` is added only when acceptance status is `APPROVED`. A warning batch can be published for review without a ready marker. If extraction, validation, or logging fails, it removes the staged batch and publishes no partial output. This full-snapshot package does not include incremental deletion tombstones or update incremental hash state; consumers must distinguish `extraction_window: full_snapshot` from incremental deltas. `APPROVED` is Stage 1 handover readiness, not business sign-off or proof of upstream completeness.
 
 The content-hash incremental method prevents unchanged rows from being re-exported while retaining full source-table scans for correctness. `full_snapshot` on the legacy exporters and the manual runner is not a verified incremental watermark or proof of completeness against an external source.
 
@@ -157,6 +157,45 @@ PostgreSQL service with:
 The test requires the owner-only repository `.env` settings and a local
 `smartstock_pipeline` database at `127.0.0.1:15432`. It creates and drops only a
 uniquely named `smartstock_pipeline_test_*` database; it refuses remote hosts or
-other configured source databases. All fixture rows are synthetic. The test
-checks a five-table baseline, unchanged and changed deltas, deletion tombstones,
-contract headers, private output permissions, changed deltas held for review, review blocking and approval/rejection state transitions, retry after schema repair, failed-schema non-publication and watermark stability, run metadata, and handover-marker recovery. It does not read or export client rows.
+other configured source databases. All fixture rows are synthetic. The test checks a five-table baseline, unchanged and changed deltas, deletion tombstones, contract headers, private output permissions, changed deltas held for review, review blocking and approval/rejection state transitions, retry after schema repair, failed-schema non-publication and watermark stability, run metadata, and handover-marker recovery. It does not read or export client rows.
+
+## Stage 2 transformation
+
+The unified CLI is available with `python -m smartstock_pipeline`. Stage 1 extraction and Stage 2 transformation can be run separately, or in one gated invocation. Select `incremental` only when using the database-backed content-hash state; `full-snapshot` performs a separate full export and does not update that incremental state.
+
+Run extraction alone:
+
+```sh
+python -m smartstock_pipeline extract \\
+  --mode incremental \\
+  --output-dir /secure/path/to/new-stage1-batch
+```
+
+Run the full approved extraction-to-transformation flow:
+
+```sh
+python -m smartstock_pipeline run \\
+  --mode incremental \\
+  --output-dir /secure/path/to/new-stage1-batch \\
+  --transform-output-dir /secure/path/to/new-stage2-output \\
+  --config /secure/path/to/approved-stage2-config.json \\
+  --state-dir /secure/path/to/stage2-reference-state
+```
+
+`run` starts Stage 2 only when Stage 1's metadata, acceptance record, and ready marker agree on the same `APPROVED` run ID. A `MANUAL REVIEW` or rejected Stage 1 batch is held (exit code 2) and is never transformed. Runtime/execution errors return 1. The CLI does not silently approve a batch or invent business mappings.
+
+To transform a previously approved batch without re-extracting:
+
+```sh
+python -m smartstock_pipeline transform \\
+  --input-dir /secure/path/to/approved-stage1-package \\
+  --output-dir /secure/path/to/new-transformation-output \\
+  --config /secure/path/to/approved-stage2-config.json \\
+  --state-dir /secure/path/to/stage2-reference-state
+```
+
+The configuration JSON must be a regular file owned by the current user with mode `0600`. It must explicitly provide `reporting_timezone`, `source_timezone`, `order_status_map`, `eligible_sales_statuses`, `movement_type_map`, and `rejection_threshold` (a fraction from 0 through 1). `fast_moving_min_monthly_quantity` is optional; omitted/null leaves classification values null. These fields intentionally have no inferred production defaults: confirm code mappings, timestamp semantics, and thresholds before processing actual data. The runner requires a matching successful Stage 1 metadata log as well as the five CSV contracts, acceptance record, and ready marker. Full snapshots replace Stage 2 reference state; the initial baseline initializes it; later deltas must follow its exact recorded parent and apply tombstones.
+
+The private output contains nine contract CSVs, a value-free and rule-linked `profile_report.json`, `validation_report.json`, checksummed `manifest.json`, `acceptance.json`, restricted `quarantine.csv` with run/batch/rule lineage, and `exclusion_audit.json`. Only `APPROVED` output gets `handover_ready.json` and advances state. `MANUAL REVIEW`/`REJECTED` runs return exit code 2 and do not advance state; execution errors return 1. Stage 2 does not send the package to Stage 3. Retries use a new empty output directory and attempt ID; the same package/configuration fingerprint gets a stable idempotency key, and an already-consumed incremental parent is rejected.
+
+Verification on 2026-11-29: 10 focused Stage 2 tests and all 81 repository tests passed. Fresh synthetic Stage 1-to-Stage 2 E2E approved the clean fixture (800 inputs; 31/31 checks passed) and held the deliberately invalid fixture (312/800 quarantined; V-10 and V-11 failed; no ready marker or reference-state advance). Measured failure-fixture profile counts are documented in `Documentation/Transformation/Transformation.md` and are synthetic only. V-01–V-11 implementation is covered by tests. Actual-data profiling/acceptance, business configuration approval, and Stage 3 handover remain pending; do not treat synthetic verification as production acceptance.

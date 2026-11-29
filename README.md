@@ -145,6 +145,41 @@ Run the unit tests with:
 python -m unittest discover -s tests -v
 ```
 
+## Stage 3 warehouse load (synthetic verification only)
+
+Apply the analytical target schema explicitly to the dedicated Pipeline database
+before loading (never run this against Capstone or production data):
+
+```sh
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/warehouse_schema.sql
+python -m smartstock_pipeline.load_pipeline --input-dir /restricted/approved-stage2-run
+```
+
+The loader accepts only a complete `FULL_CUMULATIVE` package with `SUCCESS`
+`manifest.json`, a matching `APPROVED` `acceptance.json`, and exactly nine
+dataset entries. Each entry declares `file`, ordered `columns`, `record_count`,
+and SHA-256 `sha256`; paths must remain within the package. CSV headers, row
+counts, checksums, primary keys, required values, foreign keys, numeric/domain
+constraints, and post-load values/counts are checked. The loader uses PostgreSQL
+COPY into temporary tables, a transaction-scoped advisory lock, and a single
+transaction for snapshot replacement. Any failure rolls back the prior target
+snapshot. Incremental-only Stage 2 packages are refused.
+
+Run the isolated synthetic PostgreSQL integration check with:
+
+```sh
+.venv/bin/python scripts/test_load_pipeline_postgres_e2e.py
+```
+
+The test reads the owner-only settings from `/root/tmp/SmartStock_Pipeline/.env`
+(override with `SMARTSTOCK_TEST_ENV_FILE`), creates and drops only a uniquely
+named `smartstock_pipeline_test_*` database on the loopback Pipeline service,
+and uses synthetic fixtures only. It verifies a successful nine-table snapshot,
+foreign-key rejection, and rollback preservation. It does not load, inspect, or
+export client-derived transformation files. Audit tables, durable batch
+deduplication, and the full pre/post-load validation/reporting checklist remain
+separate Stage 3 work.
+
 ## PostgreSQL end-to-end test
 
 Run the synthetic Stage 1 integration test against the dedicated local Pipeline

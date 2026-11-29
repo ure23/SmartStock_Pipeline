@@ -1,0 +1,140 @@
+"""Synthetic Stage 3 PostgreSQL integration test; creates/drops only a test DB."""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import os
+import sys
+import uuid
+from datetime import datetime
+from pathlib import Path
+
+import psycopg
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from smartstock_pipeline.db import DatabaseConfig  # noqa: E402
+from smartstock_pipeline.load_pipeline import DATASETS, LoadError, load_pipeline  # noqa: E402
+
+
+def read_env(path: Path) -> dict[str, str]:
+    stat = path.stat()
+    if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+        raise RuntimeError(".env must be owner-only and mode 0600")
+    values = {}
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            values[key] = value
+    return values
+
+
+def make_handover(path: Path, *, label: str, orphan: bool = False) -> None:
+    path.mkdir(mode=0o700)
+    manifest = {
+        "schema_version": "1",
+        "run_id": f"TRF-{label}",
+        "parent_run_id": "RUN-synthetic-parent",
+        "batch_id": f"BATCH-{label}",
+        "batch_window": "initial_baseline",
+        "snapshot_type": "FULL_CUMULATIVE",
+        "status": "SUCCESS",
+        "datasets": {},
+    }
+    rows = {
+        "dim_product": [[1, f"Synthetic {label}", "Demo", "2.50", 3, "active", "2026-01-01 00:00:00"]],
+        "dim_order": [[10, 99, "2026-01-02", "SYNTHETIC", "5.00"]],
+        "fact_order_item": [[20, 10, 999 if orphan else 1, "2026-01-02", "SYNTHETIC", 2, "2.50", "5.00"]],
+        "fact_inventory_snapshot": [],
+        "fact_stock_movement": [],
+        "agg_monthly_product_demand": [],
+        "agg_monthly_order_sales": [],
+        "agg_monthly_product_movement": [],
+        "agg_annual_stock_in": [],
+    }
+    for dataset in DATASETS:
+        filename = dataset.name + ".csv"
+        output = path / filename
+        with output.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(dataset.columns)
+            writer.writerows(rows[dataset.name])
+        manifest["datasets"][dataset.name] = {
+            "file": filename,
+            "columns": list(dataset.columns),
+            "record_count": len(rows[dataset.name]),
+            "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
+        }
+    manifest_path = path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+    (path / "acceptance.json").write_text(json.dumps({
+        "decision": "APPROVED",
+        "run_id": manifest["run_id"],
+        "batch_id": manifest["batch_id"],
+        "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+    }), encoding="utf-8")
+    for item in path.iterdir():
+        item.chmod(0o600)
+
+
+def main() -> int:
+    env_path = Path(os.environ.get("SMARTSTOCK_TEST_ENV_FILE", "/root/tmp/SmartStock_Pipeline/.env"))
+    env = read_env(env_path)
+    if env.get("SMARTSTOCK_DB_HOST") not in {"127.0.0.1", "localhost"}:
+        raise RuntimeError("Refusing non-loopback PostgreSQL host")
+    if env.get("SMARTSTOCK_DB_NAME") != "smartstock_pipeline":
+        raise RuntimeError("Refusing unexpected base database; expected smartstock_pipeline")
+    port = int(env.get("SMARTSTOCK_DB_PORT", "15432"))
+    app_user = env["SMARTSTOCK_DB_USER"]
+    app_password = env["SMARTSTOCK_DB_PASSWORD"]
+    admin_password = env["POSTGRES_ADMIN_PASSWORD"]
+    test_db = f"smartstock_pipeline_test_{datetime.now().strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8]}"
+    if not test_db.startswith("smartstock_pipeline_test_"):
+        raise RuntimeError("Disposable database name safety check failed")
+    admin = DatabaseConfig("127.0.0.1", port, "postgres", "postgres", admin_password, 5)
+    app = DatabaseConfig("127.0.0.1", port, test_db, app_user, app_password, 5)
+    scratch = ROOT / ".test-load-scratch" / uuid.uuid4().hex
+    scratch.mkdir(parents=True, mode=0o700)
+    created = False
+    try:
+        with psycopg.connect(host=admin.host, port=admin.port, dbname=admin.dbname, user=admin.user, password=admin.password, connect_timeout=5, autocommit=True) as conn:
+            exists = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (test_db,)).fetchone()
+            if exists:
+                raise RuntimeError("Unique disposable database unexpectedly exists; refusing to reuse it")
+            conn.execute(psycopg.sql.SQL("CREATE DATABASE {} OWNER {}").format(psycopg.sql.Identifier(test_db), psycopg.sql.Identifier(app_user)))
+            created = True
+        with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
+            conn.execute((ROOT / "db" / "warehouse_schema.sql").read_text(encoding="utf-8"), prepare=False)
+        good = scratch / "good"
+        bad = scratch / "bad"
+        make_handover(good, label="initial")
+        result = load_pipeline(good, config=app)
+        assert result["status"] == "SUCCESS"
+        assert result["records_loaded"]["dim_product"] == 1
+        with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic initial",)
+            assert conn.execute("SELECT COUNT(*) FROM warehouse.fact_order_item").fetchone() == (1,)
+        make_handover(bad, label="invalid", orphan=True)
+        try:
+            load_pipeline(bad, config=app)
+        except LoadError as exc:
+            assert "Orphan product_id" in str(exc)
+        else:
+            raise AssertionError("Orphan fact row unexpectedly loaded")
+        with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic initial",)
+            assert conn.execute("SELECT COUNT(*) FROM warehouse.fact_order_item").fetchone() == (1,)
+        print("synthetic PostgreSQL loader E2E: initial 9-table snapshot committed; invalid FK rejected; prior snapshot preserved")
+        return 0
+    finally:
+        if created:
+            with psycopg.connect(host=admin.host, port=admin.port, dbname=admin.dbname, user=admin.user, password=admin.password, connect_timeout=5, autocommit=True) as conn:
+                conn.execute(psycopg.sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(psycopg.sql.Identifier(test_db)))
+        import shutil
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

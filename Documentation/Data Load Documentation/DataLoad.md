@@ -4,7 +4,33 @@
 
 **Pipeline Stage:** Stage 3 – Data Load
 
-**Documentation Status:** Proposed Design
+**Documentation Status:** Target schema and transactional loader implemented; audit registry, duplicate-batch handling, and remaining load checks are still open.
+
+## Implementation checkpoint — 2026-12-10
+
+`db/warehouse_schema.sql` creates the two schemas and nine documented warehouse
+tables with their keys, foreign keys, checks, and supporting indexes.
+`smartstock_pipeline/load_pipeline.py` accepts only a checksum-verified,
+approved, full-cumulative nine-file handover; it stages through PostgreSQL COPY,
+validates rows and references, replaces the snapshot in dependency order, and
+reconciles row counts and business-column values within one transaction.
+
+The machine-readable handover contract is: `manifest.json` with `status` equal
+to `SUCCESS`, `snapshot_type` equal to `FULL_CUMULATIVE`, non-empty `run_id` and
+`batch_id`, and a `datasets` object containing exactly the nine documented
+dataset names. Each dataset entry declares a package-local `file`, exact ordered
+`columns`, integer `record_count`, and lowercase SHA-256 `sha256` of the CSV
+bytes. `acceptance.json` must declare `decision: APPROVED`, matching `run_id`
+and `batch_id`, and may include `manifest_sha256` (if present it must match).
+This is the current Stage 3 input contract; it does not authorize reading a
+client-derived package during synthetic verification.
+
+Synthetic-only verification on 2026-12-10: seven handover unit tests passed;
+PostgreSQL E2E committed a nine-table synthetic snapshot and rejected a
+synthetic orphan fact while preserving the previously committed snapshot. No
+client-derived transformation package was loaded. Issues #17 and #18 remain
+open: audit/run logging, committed-batch deduplication, complete validation
+coverage/reporting, and related operational acceptance are not claimed complete.
 
 ## Objective
 
@@ -504,7 +530,7 @@ If a non-critical warning occurs, the batch must be held for manual review befor
 
 No additional data cleaning or business transformation must be performed during the Load Stage. Identified issues must be reported to the appropriate stage for correction.
 
-**Actual Validation Results:** Pending implementation and execution of the Load Stage.
+**Actual Validation Results:** See the dated synthetic-only implementation checkpoint above. This does not constitute a client-data load or complete Stage 3 acceptance.
 
 ## 6. Load Metadata and Log Specification
 
@@ -785,22 +811,22 @@ The previous accepted warehouse snapshot must remain available if the current ba
 
 | Validation Component | Current Result |
 | --- | --- |
-| Pre-Load Validation | NOT YET TESTED |
-| dim_product Load | NOT YET TESTED |
-| dim_order Load | NOT YET TESTED |
-| fact_order_item Load | NOT YET TESTED |
-| fact_inventory_snapshot Load | NOT YET TESTED |
-| fact_stock_movement Load | NOT YET TESTED |
-| agg_monthly_product_demand Load | NOT YET TESTED |
-| agg_monthly_order_sales Load | NOT YET TESTED |
-| agg_monthly_product_movement Load | NOT YET TESTED |
-| agg_annual_stock_in Load | NOT YET TESTED |
-| Record Reconciliation | NOT YET TESTED |
-| Aggregate Reconciliation | NOT YET TESTED |
-| Rollback and Idempotency | NOT YET TESTED |
-| Overall Load | PENDING IMPLEMENTATION |
+| Pre-Load Validation | Synthetic manifest, checksum, header, count, acceptance, PK, and FK checks exercised; other checks remain open |
+| dim_product Load | Synthetic PostgreSQL E2E PASS |
+| dim_order Load | Synthetic PostgreSQL E2E PASS |
+| fact_order_item Load | Synthetic PostgreSQL E2E PASS; orphan-FK rejection PASS |
+| fact_inventory_snapshot Load | Synthetic PostgreSQL E2E PASS (zero-row fixture) |
+| fact_stock_movement Load | Synthetic PostgreSQL E2E PASS (zero-row fixture) |
+| agg_monthly_product_demand Load | Synthetic PostgreSQL E2E PASS (zero-row fixture) |
+| agg_monthly_order_sales Load | Synthetic PostgreSQL E2E PASS (zero-row fixture) |
+| agg_monthly_product_movement Load | Synthetic PostgreSQL E2E PASS (zero-row fixture) |
+| agg_annual_stock_in Load | Synthetic PostgreSQL E2E PASS (zero-row fixture) |
+| Record Reconciliation | Synthetic target counts and exact business values PASS |
+| Aggregate Reconciliation | Not yet separately tested |
+| Rollback and Idempotency | Synthetic FK failure rollback preservation PASS; duplicate-batch idempotency not implemented |
+| Overall Load | Synthetic loader slice implemented; full Stage 3 acceptance remains pending |
 
-The validation summary will be updated with actual results once the Load Stage has been implemented and executed.
+The validation summary records the synthetic checks completed so far; it does not represent a client-data run or full Load Stage acceptance.
 
 ## 9. Common Load Problems and Mitigation
 

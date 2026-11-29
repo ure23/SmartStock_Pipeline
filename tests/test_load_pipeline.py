@@ -1,0 +1,120 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from smartstock_pipeline.load_pipeline import DATASETS, LoadError, validate_handover
+
+
+class LoadHandoverTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.manifest: dict[str, object] = {
+            "schema_version": "1",
+            "run_id": "TRF-test-run",
+            "parent_run_id": "RUN-test-parent",
+            "batch_id": "BATCH-test-001",
+            "batch_window": "initial_baseline",
+            "snapshot_type": "FULL_CUMULATIVE",
+            "status": "SUCCESS",
+            "datasets": {},
+        }
+        for dataset in DATASETS:
+            filename = f"{dataset.name}.csv"
+            path = self.root / filename
+            with path.open("w", encoding="utf-8", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(dataset.columns)
+                if dataset.name == "dim_product":
+                    writer.writerow([1, "Synthetic item", "Demo", "2.50", 3, "active", "2026-01-01 00:00:00"])
+            self.manifest["datasets"][dataset.name] = {
+                "file": filename,
+                "columns": list(dataset.columns),
+                "record_count": 1 if dataset.name == "dim_product" else 0,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
+        manifest_path = self.root / "manifest.json"
+        manifest_path.write_text(json.dumps(self.manifest), encoding="utf-8")
+        digest = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+        (self.root / "acceptance.json").write_text(json.dumps({
+            "decision": "APPROVED",
+            "run_id": self.manifest["run_id"],
+            "batch_id": self.manifest["batch_id"],
+            "manifest_sha256": digest,
+        }), encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def refresh_hash(self, dataset_name: str) -> None:
+        entry = self.manifest["datasets"][dataset_name]
+        path = self.root / entry["file"]
+        entry["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        (self.root / "manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
+        acceptance_path = self.root / "acceptance.json"
+        acceptance = json.loads(acceptance_path.read_text(encoding="utf-8"))
+        acceptance["manifest_sha256"] = hashlib.sha256((self.root / "manifest.json").read_bytes()).hexdigest()
+        acceptance_path.write_text(json.dumps(acceptance), encoding="utf-8")
+
+    def test_valid_handover_requires_all_nine_files_and_returns_counts(self) -> None:
+        manifest, paths, counts, digest = validate_handover(self.root)
+        self.assertEqual(manifest["batch_id"], "BATCH-test-001")
+        self.assertEqual(len(paths), 9)
+        self.assertEqual(counts["dim_product"], 1)
+        self.assertEqual(counts["dim_order"], 0)
+        self.assertEqual(len(digest), 64)
+
+    def test_unapproved_or_incremental_snapshot_is_rejected(self) -> None:
+        acceptance = json.loads((self.root / "acceptance.json").read_text())
+        acceptance["decision"] = "MANUAL REVIEW"
+        (self.root / "acceptance.json").write_text(json.dumps(acceptance))
+        with self.assertRaisesRegex(LoadError, "APPROVED"):
+            validate_handover(self.root)
+
+    def test_missing_file_is_not_treated_as_empty(self) -> None:
+        (self.root / "agg_annual_stock_in.csv").unlink()
+        with self.assertRaises((FileNotFoundError, LoadError)):
+            validate_handover(self.root)
+
+    def test_checksum_mismatch_is_rejected(self) -> None:
+        with (self.root / "dim_product.csv").open("a") as stream:
+            stream.write("2,Another synthetic item,Demo,1.00,0,active,2026-01-02 00:00:00\n")
+        with self.assertRaisesRegex(LoadError, "checksum"):
+            validate_handover(self.root)
+
+    def test_count_mismatch_is_rejected(self) -> None:
+        entry = self.manifest["datasets"]["dim_product"]
+        entry["record_count"] = 0
+        (self.root / "manifest.json").write_text(json.dumps(self.manifest))
+        acceptance = json.loads((self.root / "acceptance.json").read_text())
+        acceptance["manifest_sha256"] = hashlib.sha256((self.root / "manifest.json").read_bytes()).hexdigest()
+        (self.root / "acceptance.json").write_text(json.dumps(acceptance))
+        with self.assertRaisesRegex(LoadError, "record count"):
+            validate_handover(self.root)
+
+    def test_manifest_path_traversal_is_rejected(self) -> None:
+        self.manifest["datasets"]["dim_product"]["file"] = "../dim_product.csv"
+        (self.root / "manifest.json").write_text(json.dumps(self.manifest))
+        acceptance = json.loads((self.root / "acceptance.json").read_text())
+        acceptance["manifest_sha256"] = hashlib.sha256((self.root / "manifest.json").read_bytes()).hexdigest()
+        (self.root / "acceptance.json").write_text(json.dumps(acceptance))
+        with self.assertRaisesRegex(LoadError, "file name"):
+            validate_handover(self.root)
+
+    def test_manifest_rejects_unknown_or_missing_dataset(self) -> None:
+        del self.manifest["datasets"]["dim_product"]
+        (self.root / "manifest.json").write_text(json.dumps(self.manifest))
+        acceptance = json.loads((self.root / "acceptance.json").read_text())
+        acceptance["manifest_sha256"] = hashlib.sha256((self.root / "manifest.json").read_bytes()).hexdigest()
+        (self.root / "acceptance.json").write_text(json.dumps(acceptance))
+        with self.assertRaisesRegex(LoadError, "exactly all nine"):
+            validate_handover(self.root)
+
+
+if __name__ == "__main__":
+    unittest.main()

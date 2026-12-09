@@ -69,7 +69,10 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 def validate_handover(input_dir: Path) -> tuple[dict[str, Any], dict[str, Path], dict[str, int], str]:
     """Validate approved manifest, all nine files, declared schemas/counts/checksums."""
-    root = input_dir.resolve(strict=True)
+    try:
+        root = input_dir.resolve(strict=True)
+    except OSError as exc:
+        raise LoadError("Input directory does not exist or cannot be accessed") from exc
     if not root.is_dir():
         raise LoadError("Input path must be a directory")
     manifest_path = root / MANIFEST_NAME
@@ -98,7 +101,10 @@ def validate_handover(input_dir: Path) -> tuple[dict[str, Any], dict[str, Path],
         filename = entry.get("file")
         if not isinstance(filename, str) or Path(filename).name != filename:
             raise LoadError(f"Dataset path must be a file name inside the handover: {name}")
-        path = (root / filename).resolve(strict=True)
+        try:
+            path = (root / filename).resolve(strict=True)
+        except OSError as exc:
+            raise LoadError(f"Dataset file is missing or cannot be accessed: {name}") from exc
         if path.parent != root or not path.is_file():
             raise LoadError(f"Dataset file is missing or outside the handover: {name}")
         if entry.get("columns") != list(spec.columns):

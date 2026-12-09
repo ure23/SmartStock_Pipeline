@@ -78,8 +78,13 @@ class LoadHandoverTests(unittest.TestCase):
 
     def test_missing_file_is_not_treated_as_empty(self) -> None:
         (self.root / "agg_annual_stock_in.csv").unlink()
-        with self.assertRaises((FileNotFoundError, LoadError)):
+        with self.assertRaisesRegex(LoadError, "Dataset file is missing"):
             validate_handover(self.root)
+
+    def test_missing_input_directory_is_reported_as_load_error(self) -> None:
+        missing = self.root / "does-not-exist"
+        with self.assertRaisesRegex(LoadError, "Input directory does not exist"):
+            validate_handover(missing)
 
     def test_checksum_mismatch_is_rejected(self) -> None:
         with (self.root / "dim_product.csv").open("a") as stream:

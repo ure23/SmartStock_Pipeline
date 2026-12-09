@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS warehouse.fact_stock_movement (
     loaded_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 CREATE TABLE IF NOT EXISTS warehouse.agg_monthly_product_demand (
-    order_month CHAR(7) NOT NULL CHECK (order_month ~ '^\\d{4}-(0[1-9]|1[0-2])$'),
+    order_month CHAR(7) NOT NULL CHECK (order_month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
     product_id INTEGER NOT NULL REFERENCES warehouse.dim_product(product_id),
     quantity_sold INTEGER NOT NULL CHECK (quantity_sold >= 0),
     movement_class TEXT,
@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS warehouse.agg_monthly_product_demand (
     PRIMARY KEY (order_month, product_id)
 );
 CREATE TABLE IF NOT EXISTS warehouse.agg_monthly_order_sales (
-    order_month CHAR(7) PRIMARY KEY CHECK (order_month ~ '^\\d{4}-(0[1-9]|1[0-2])$'),
+    order_month CHAR(7) PRIMARY KEY CHECK (order_month ~ '^[0-9]{4}-(0[1-9]|1[0-2])$'),
     order_count INTEGER NOT NULL CHECK (order_count >= 0),
     sales_amount NUMERIC(12,2) NOT NULL CHECK (sales_amount >= 0),
     batch_id TEXT NOT NULL,

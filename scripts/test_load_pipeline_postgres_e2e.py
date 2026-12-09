@@ -5,6 +5,7 @@ import csv
 import hashlib
 import json
 import os
+import shutil
 import sys
 import uuid
 from datetime import datetime
@@ -79,6 +80,28 @@ def make_handover(path: Path, *, label: str, orphan: bool = False) -> None:
         item.chmod(0o600)
 
 
+def make_conflicting_handover(source: Path, path: Path) -> None:
+    """Create a changed, still internally valid manifest reusing one batch ID."""
+    shutil.copytree(source, path)
+    product_file = path / "dim_product.csv"
+    with product_file.open(encoding="utf-8", newline="") as stream:
+        rows = list(csv.reader(stream))
+    rows[1][1] = "Synthetic changed"
+    with product_file.open("w", encoding="utf-8", newline="") as stream:
+        csv.writer(stream, lineterminator="\n").writerows(rows)
+    manifest_path = path / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["run_id"] = "TRF-corrected-content"
+    manifest["datasets"]["dim_product"]["sha256"] = hashlib.sha256(product_file.read_bytes()).hexdigest()
+    manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
+    acceptance = json.loads((path / "acceptance.json").read_text(encoding="utf-8"))
+    acceptance["run_id"] = manifest["run_id"]
+    acceptance["manifest_sha256"] = hashlib.sha256(manifest_path.read_bytes()).hexdigest()
+    (path / "acceptance.json").write_text(json.dumps(acceptance), encoding="utf-8")
+    for item in path.iterdir():
+        item.chmod(0o600)
+
+
 def main() -> int:
     env_path = Path(os.environ.get("SMARTSTOCK_TEST_ENV_FILE", "/root/tmp/SmartStock_Pipeline/.env"))
     env = read_env(env_path)
@@ -116,6 +139,28 @@ def main() -> int:
         with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
             assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic initial",)
             assert conn.execute("SELECT COUNT(*) FROM warehouse.fact_order_item").fetchone() == (1,)
+            audit = conn.execute("SELECT status, batch_id FROM pipeline_audit.load_runs WHERE load_run_id = %s", (result["run_id"],)).fetchone()
+            assert audit == ("SUCCESS", "BATCH-initial")
+            assert conn.execute("SELECT records_inserted, records_loaded FROM pipeline_audit.load_table_log WHERE load_run_id = %s AND table_name = 'dim_product'", (result["run_id"],)).fetchone() == (1, 1)
+            assert conn.execute("SELECT manifest_sha256 FROM pipeline_audit.committed_batches WHERE batch_id = 'BATCH-initial'").fetchone()[0] == result["manifest_sha256"]
+        duplicate = load_pipeline(good, config=app)
+        assert duplicate["status"] == "SKIPPED_DUPLICATE"
+        assert duplicate["records_loaded"]["dim_product"] == 0
+        with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM pipeline_audit.committed_batches WHERE batch_id = 'BATCH-initial'").fetchone() == (1,)
+            assert conn.execute("SELECT status FROM pipeline_audit.load_runs WHERE load_run_id = %s", (duplicate["run_id"],)).fetchone() == ("SKIPPED_DUPLICATE",)
+        changed = scratch / "changed"
+        make_conflicting_handover(good, changed)
+        try:
+            load_pipeline(changed, config=app)
+        except LoadError as exc:
+            assert "different manifest" in str(exc)
+        else:
+            raise AssertionError("Modified content reused an existing batch ID")
+        with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
+            conflict_run = conn.execute("SELECT status FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-initial' ORDER BY started_at DESC LIMIT 1").fetchone()
+            assert conflict_run == ("FAILED",)
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic initial",)
         make_handover(bad, label="invalid", orphan=True)
         try:
             load_pipeline(bad, config=app)
@@ -126,7 +171,10 @@ def main() -> int:
         with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
             assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic initial",)
             assert conn.execute("SELECT COUNT(*) FROM warehouse.fact_order_item").fetchone() == (1,)
-        print("synthetic PostgreSQL loader E2E: initial 9-table snapshot committed; invalid FK rejected; prior snapshot preserved")
+            failed_run = conn.execute("SELECT status, error_code FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1").fetchone()
+            assert failed_run == ("FAILED", "LoadError")
+            assert conn.execute("SELECT COUNT(*) FROM pipeline_audit.load_table_log WHERE load_run_id = (SELECT load_run_id FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1) AND status = 'FAILED'").fetchone() == (9,)
+        print("synthetic PostgreSQL loader E2E: snapshot committed; identical duplicate skipped; changed duplicate rejected; FK failure audited; prior snapshot preserved")
         return 0
     finally:
         if created:

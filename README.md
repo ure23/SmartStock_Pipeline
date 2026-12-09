@@ -137,6 +137,20 @@ python -m smartstock_pipeline.validate_contract --products-materials /path/produ
 
 Use `--csv-only` when no database connection is needed; it skips live-schema and source-count checks. All five CSV paths are required; absent outputs fail validation rather than being treated as empty. Database-backed validation compares aggregate per-table counts but does not prove row-by-row identity or completeness for an unverified incremental window.
 
+## Stage 2 transformation
+
+`smartstock_pipeline.transform` consumes only a Stage 1 handover directory whose manifest, acceptance record, readiness marker, successful run log, CSV contracts, and run IDs agree. It does not query the Stage 1 database. The approved configuration and cumulative reference-state directory are mandatory inputs; business status mappings, movement mappings, time zones, and rejection threshold are never guessed. The fast-moving threshold is optional; without an approved configured value the movement class remains unclassified. Use only owner-restricted configuration/state/output locations and synthetic fixtures for development.
+
+```sh
+python -m smartstock_pipeline.transform \
+  --input-dir /secure/path/approved-stage1-batch \
+  --output-dir /secure/path/new-stage2-run \
+  --config /secure/path/approved-transform-config.json \
+  --state-dir /secure/path/stage2-reference-state
+```
+
+The output includes nine loader-contract CSVs, a value-free profile, validation report, quarantine/exclusion audit, manifest/checksums, and acceptance metadata. A ready marker and reference-state advancement are written only for an approved result. The module has synthetic unit/package tests; this documentation does not claim a client-data run or business approval.
+
 ## Unit tests
 
 Run the unit tests with:
@@ -171,14 +185,14 @@ Run the isolated synthetic PostgreSQL integration check with:
 .venv/bin/python scripts/test_load_pipeline_postgres_e2e.py
 ```
 
-The test reads the owner-only settings from `/root/tmp/SmartStock_Pipeline/.env`
+The test reads owner-only settings from `/root/tmp/SmartStock_Pipeline/.env`
 (override with `SMARTSTOCK_TEST_ENV_FILE`), creates and drops only a uniquely
 named `smartstock_pipeline_test_*` database on the loopback Pipeline service,
-and uses synthetic fixtures only. It verifies a successful nine-table snapshot,
+and uses synthetic fixtures only. The current test also verifies durable
+run/table audit records, same-manifest duplicate skipping, failed-batch audit,
 foreign-key rejection, and rollback preservation. It does not load, inspect, or
-export client-derived transformation files. Audit tables, durable batch
-deduplication, and the full pre/post-load validation/reporting checklist remain
-separate Stage 3 work.
+export client-derived transformation files. Run it only when creation and
+deletion of that disposable test database are specifically authorized. The loader uses database-backed audit records; scheduled execution, notifications, retention cleanup, and row-level quarantine are not implemented.
 
 ## PostgreSQL end-to-end test
 

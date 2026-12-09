@@ -4,7 +4,7 @@
 
 **Pipeline Stage:** Stage 3 – Data Load
 
-**Documentation Status:** Target schema and transactional loader implemented; audit registry, duplicate-batch handling, and remaining load checks are still open.
+**Documentation Status:** Target schema, transactional loader, validation, audit registry, and duplicate-batch handling are implemented locally. Production/client-data loading, scheduled operation, retention automation, and formal Stage 3 acceptance are not verified.
 
 ## Implementation checkpoint — 2026-12-10
 
@@ -25,12 +25,17 @@ and `batch_id`, and may include `manifest_sha256` (if present it must match).
 This is the current Stage 3 input contract; it does not authorize reading a
 client-derived package during synthetic verification.
 
-Synthetic-only verification on 2026-12-10: seven handover unit tests passed;
-PostgreSQL E2E committed a nine-table synthetic snapshot and rejected a
-synthetic orphan fact while preserving the previously committed snapshot. No
-client-derived transformation package was loaded. Issues #17 and #18 remain
-open: audit/run logging, committed-batch deduplication, complete validation
-coverage/reporting, and related operational acceptance are not claimed complete.
+Synthetic-only verification on 2026-12-10: nine focused handover tests and all 90 repository unit tests passed. A fresh, isolated PostgreSQL 17 cluster E2E committed a nine-table synthetic snapshot; verified exact duplicate skip, changed-content reuse rejection, persisted success/failure audit rows, orphan-FK failure, and preservation of the prior snapshot. The E2E used only synthetic data in a temporary local cluster. No client-derived package was loaded. Do not report operational or business acceptance from synthetic verification.
+
+The audit schema adds `pipeline_audit.load_runs`, `pipeline_audit.load_table_log`,
+and `pipeline_audit.committed_batches`. A run-start row is committed before
+loading; successful table counts and the committed-batch record are committed
+atomically with the warehouse snapshot; a failed load is recorded after the
+snapshot transaction rolls back. Error records omit raw database exception
+text and row values. An exact previously committed batch/checksum is skipped;
+reusing a batch ID with a different checksum fails and requires a new approved
+correction batch ID. The application role needs explicit access to both schemas
+and the privileges documented below; the loader does not create schema objects.
 
 ## Objective
 
@@ -93,8 +98,8 @@ The target database is dedicated to the SmartStock Pipeline and is separate from
 | --- | --- |
 | Load Technology | Python and PostgreSQL SQL |
 | Proposed Load Script | smartstock_pipeline/load_pipeline.py |
-| Load Frequency | Daily |
-| Proposed Load Schedule | 4:00 AM, Philippine Standard Time |
+| Load Frequency | Not scheduled in this repository; manually invoked CLI |
+| Proposed Load Schedule | 4:00 AM Philippine Standard Time (proposal only; not configured) |
 | Load Method | Bulk loading using PostgreSQL COPY and SQL INSERT |
 | Write Strategy | Full snapshot refresh |
 | Expected Record Count | Based on the approved Transformation Stage metadata |
@@ -530,7 +535,7 @@ If a non-critical warning occurs, the batch must be held for manual review befor
 
 No additional data cleaning or business transformation must be performed during the Load Stage. Identified issues must be reported to the appropriate stage for correction.
 
-**Actual Validation Results:** See the dated synthetic-only implementation checkpoint above. This does not constitute a client-data load or complete Stage 3 acceptance.
+**Actual Validation Results:** The loader's synthetic-only checks are described in the dated checkpoint above. The PostgreSQL E2E must be rerun after the current audit changes before those changes are verified. This is not a client-data load or complete Stage 3 acceptance.
 
 ## 6. Load Metadata and Log Specification
 
@@ -552,7 +557,7 @@ The Load Stage records one summary for each execution and detailed metadata for 
 | load_start_ts | Records the start of the loading process | ISO 8601 timestamp |
 | load_end_ts | Records the end of the loading process | ISO 8601 timestamp |
 | load_duration_sec | Records the total loading duration in seconds | Nonnegative number |
-| status | Identifies the execution status | STARTED, SUCCESS, FAILED, HELD, SKIPPED |
+| status | Identifies the execution status | STARTED, SUCCESS, FAILED, SKIPPED_DUPLICATE |
 | acceptance_status | Identifies the final batch decision | APPROVED, MANUAL REVIEW, REJECTED, NOT APPLICABLE |
 | records_received | Number of records received from transformation | Integer |
 | records_loaded | Number of successfully committed input records | Integer |
@@ -586,12 +591,12 @@ The following locations are proposed for storing load metadata and execution log
 
 | Log Type | Storage Location |
 | --- | --- |
-| Execution Logs | pipeline/logs/load/<run_id>/ |
-| Load Run Metadata | pipeline_audit.load_runs |
-| Per-Table Load Metadata | pipeline_audit.load_table_log |
-| Committed Batch Registry | pipeline_audit.committed_batches |
-| Validation Results | pipeline/logs/load/<run_id>/ |
-| Rejected Records | pipeline/quarantine/load/<run_id>/ |
+| Execution Logs | Not implemented; database audit tables are the current record |
+| Load Run Metadata | `pipeline_audit.load_runs` |
+| Per-Table Load Metadata | `pipeline_audit.load_table_log` |
+| Committed Batch Registry | `pipeline_audit.committed_batches` |
+| Validation Results | JSONB `validation_report` in `pipeline_audit.load_runs` |
+| Rejected Records | No row-level quarantine is written by Stage 3; failures are batch-atomic and audit metadata is value-free |
 
 Successful batch metadata must be committed together with the target database changes. Failed execution logs must be recorded separately to preserve troubleshooting information after rollback.
 
@@ -611,23 +616,23 @@ Load metadata and logs must not contain database passwords, API keys, or unneces
 
 ## 7. Log Retention, Rejected Data, and Access
 
-Load logs and rejected records must be retained to support pipeline monitoring, troubleshooting, auditing, and recovery. Access to these records must be restricted to authorized personnel.
+Load audit rows support monitoring and troubleshooting. Retention limits and cleanup automation are not implemented in this repository. Access must be restricted through PostgreSQL grants and host controls.
 
 ### 7.1 Log Retention and Storage
 
 | Record Type | Retention Period | Storage Location | Justification |
 | --- | --- | --- | --- |
-| Operational Load Logs | At least 30 days | pipeline/logs/load/ | Supports monitoring and troubleshooting of recent loading activities. |
-| Detailed Validation and Audit Logs | At least 90 days | pipeline_audit schema | Provides evidence of validation, reconciliation, and batch acceptance. |
-| Rejected Records | At least 30 days | pipeline/quarantine/load/ | Allows investigation and correction of loading-related errors. |
-| Committed Batch Registry | Lifetime of the warehouse and its recoverable backups | pipeline_audit.committed_batches | Maintains batch traceability and prevents duplicate loading. |
+| Operational Load Logs | Policy pending | No separate file log | No scheduled retention cleanup is implemented. |
+| Detailed Validation and Audit Logs | Policy pending | `pipeline_audit` schema | Retention and archival require owner-approved policy. |
+| Rejected Records | Not stored row-by-row | None | Stage 3 records sanitized batch failure metadata only; the approved input remains the source for correction. |
+| Committed Batch Registry | Until an approved retention policy exists | `pipeline_audit.committed_batches` | Prevents same-batch duplicate loads. |
 | Approved Transformation Files | Until recovery and retention requirements are satisfied | Restricted transformation handover directory | Supports recovery and rerunning of failed batches. |
 
 Records involved in unresolved incidents, audits, or recovery activities must be retained beyond their normal retention period when necessary.
 
 ### 7.2 Rejected Data Management
 
-Records rejected during loading must be stored in the designated quarantine directory.
+The loader currently rejects a batch atomically and does not persist rejected row values. It stores only sanitized run status, error class, validation identifiers, and row counts in the audit schema; it does not create a row-level quarantine file.
 
 Each rejected record must include the following information:
 
@@ -690,7 +695,7 @@ The acceptance decision is based on the results of pre-load validation, post-loa
 | Critical validation failure | One or more critical checks fail | REJECTED | Roll back the transaction, record the failure, and notify the project team | Automatic | Pipeline Loader |
 | Record reconciliation failure | Loaded records or aggregate values do not match the approved input | REJECTED | Roll back the entire batch and investigate the discrepancy | Automatic | Pipeline Loader and Project Developer |
 | Temporary database failure | Database connection or locking issue prevents completion | FAILED | Retry within the approved retry limit | Automatic | Pipeline Loader |
-| Duplicate successful batch | Batch ID and manifest checksum match a previously successful load | SKIPPED | Skip loading and record the duplicate batch attempt | Automatic | Pipeline Loader |
+| Duplicate successful batch | Batch ID and manifest checksum match a previously successful load | SKIPPED_DUPLICATE | Skip loading and record the duplicate batch attempt | Automatic | Pipeline Loader |
 | Incompatible schema | Incoming columns or data types do not match the approved target contract | REJECTED | Stop loading and request correction | Automatic | Project Developer |
 
 ### 8.2 Automatic Approval
@@ -811,7 +816,7 @@ The previous accepted warehouse snapshot must remain available if the current ba
 
 | Validation Component | Current Result |
 | --- | --- |
-| Pre-Load Validation | Synthetic manifest, checksum, header, count, acceptance, PK, and FK checks exercised; other checks remain open |
+| Pre-Load Validation | Synthetic E2E: approved manifest, checksum, header/count, PK/FK, target-column/type, and permission checks exercised |
 | dim_product Load | Synthetic PostgreSQL E2E PASS |
 | dim_order Load | Synthetic PostgreSQL E2E PASS |
 | fact_order_item Load | Synthetic PostgreSQL E2E PASS; orphan-FK rejection PASS |
@@ -823,8 +828,8 @@ The previous accepted warehouse snapshot must remain available if the current ba
 | agg_annual_stock_in Load | Synthetic PostgreSQL E2E PASS (zero-row fixture) |
 | Record Reconciliation | Synthetic target counts and exact business values PASS |
 | Aggregate Reconciliation | Not yet separately tested |
-| Rollback and Idempotency | Synthetic FK failure rollback preservation PASS; duplicate-batch idempotency not implemented |
-| Overall Load | Synthetic loader slice implemented; full Stage 3 acceptance remains pending |
+| Rollback and Idempotency | Synthetic E2E: identical batch skipped, changed checksum rejected, FK failure audited, prior snapshot preserved |
+| Overall Load | Local code and synthetic evidence complete for the tested slice; client-data, retention/operations, and formal Stage 3 acceptance remain pending |
 
 The validation summary records the synthetic checks completed so far; it does not represent a client-data run or full Load Stage acceptance.
 
@@ -868,5 +873,4 @@ The loaded data will be made available for downstream reporting and analytics on
 
 - [SmartStock Pipeline Repository](https://github.com/ure23/SmartStock_Pipeline)
 - [Stage 1: Data Extraction Documentation](../Extraction/extraction.md)
-- [Stage 2: Data Transformation Documentation](../Transformation/
-Transformation.md)
+- [Stage 2: Data Transformation Documentation](../Transformation/Transformation.md)

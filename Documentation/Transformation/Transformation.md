@@ -2,12 +2,12 @@
 
 **Project:** SmartStock: An Inventory and Delivery Tracking System with AI-Assisted Analytics  
 **Pipeline stage:** Stage 2 — Transformation  
-**Documentation status:** Stage 2 design documentation; the SmartStock Stage 1 incremental runner and daily schedule are implemented. Transformation execution remains outside this repository's Stage 1 scope.
+**Documentation status:** Stage 2 implementation exists in `smartstock_pipeline.transform`; Stage 1 extraction and Stage 2 transformation are separate commands. Business configuration and real-data acceptance remain pending.
 **Related document:** `Extraction/extraction.md` (Stage 1)
 
 ## Objective
 
-The objective of this stage is to transform the validated datasets handed over by the SmartStock Extraction Stage into cleaned, standardized, and business-ready datasets. This stage documents data profiling, cleaning, standardization, joins, derived values, aggregations, output contracts, validation, logs, and the criteria for handing approved outputs to the Load Stage. It does **not** retrieve data directly from PostgreSQL or load transformed data into the final target database.
+The objective of this stage is to transform validated Stage 1 handover datasets into cleaned, standardized, and business-ready outputs. The implementation profiles, cleans, joins, aggregates, validates, records metadata, and creates an acceptance-gated Stage 3 package. It does **not** query PostgreSQL or load transformed data into the final target database.
 
 > **Implementation alignment note:** Stage 1 runs daily at 02:00 Asia/Manila through the content-hash incremental runner, after an initial full baseline. Each run compares a repeatable-read PostgreSQL snapshot with database-resident primary-key/content-hash state, exports only new/changed rows, and writes deleted-key tombstones. The Stage 1 handover root is `~/.local/share/smartstock-pipeline/handover/`; each immutable `batch-<YYYYMMDDTHHMMSS+0800>/` directory includes the five table CSVs, `deletions.csv`, `extraction_metadata.json`, and `handover_ready.json`. The ready marker is the handover acceptance gate: Stage 2 must ignore batches without a valid marker. The extraction window is `initial_baseline` or `content_changes_since:<previous_run_id>`; the recorded last-successful run/time is not a source-date cutoff. Every run scans all source rows for changes, so the method detects only changes visible in the selected PostgreSQL snapshot, not changes missing from the external source. Batch outputs are owner-restricted and retained without automatic deletion. Stage 1 does not invoke Stage 2.
 
@@ -51,8 +51,8 @@ Stage 2 starts only for a batch with a `handover_ready.json` whose `pipeline_run
 
 | Item | Specification |
 | --- | --- |
-| Tool/technology | Proposed Python batch transformation using `pandas` for CSV profiling, cleaning, joining, and aggregation; built-in Python logging/JSON for run manifests |
-| Frequency | Stage 1 batches run daily; Stage 2 is not automatically triggered and should process validated batches through an approved consumer |
+| Tool/technology | Implemented Python batch transformation using the standard library for CSV profiling, cleaning, joins, aggregation, JSON metadata, validation, and restricted output files |
+| Frequency | Stage 1 batches run daily; Stage 2 is a manually invoked module and is not automatically triggered |
 | Schedule | Stage 1 runs at 02:00 Asia/Manila; Stage 2 may begin only after a ready marker is published |
 | Batch window | The `extraction_window` recorded in the accepted Stage 1 metadata, including any initial-baseline indicator |
 | Processing unit | One Stage 1 validated batch: five table CSVs, `deletions.csv`, extraction metadata, and the matching readiness marker, plus approved historical reference state required for incremental joins |
@@ -312,7 +312,7 @@ Each batch creates a transformation-level manifest and run log. Example values b
 | `transformation_version` | Exact script/config version | Git commit or tagged version |
 | `output_manifest` | Output paths, row counts, schema version, checksums | JSON metadata |
 
-**Proposed storage (not yet created):** `pipeline/logs/transformation/<run_id>/` containing machine-readable `manifest.json`, event log, rule statistics, validation report, and output file checksums. Logs identify data lineage through `parent_run_id` but do not copy all Stage 1 logs. Monitor failures, investigate rejected rows, reproduce a prior run with its rule version, and use a verified manifest for Load handover.
+**Implemented output:** each transformation run writes a restricted output directory containing `manifest.json`, `profile_report.json`, `validation_report.json`, `quarantine.csv`, `exclusion_audit.json`, nine dataset CSVs, and their checksums. The manifest records run/batch lineage, counts, rule statistics, configuration hash, validation results, and duration. Separate operational event logging and automated retention cleanup are not implemented here. The transformation module is manually invoked; it does not copy Stage 1 logs.
 
 ## 9. Log Retention, Rejected Data, and Access
 
@@ -352,13 +352,13 @@ Provide to Stage 3: approved `dim_`, `fact_`, and `agg_` CSV files from Section 
 
 | Component | Validation result |
 | --- | --- |
-| Product and order dimensions | NOT YET TESTED |
-| Inventory snapshot facts | NOT YET TESTED |
-| Order-item facts and monthly demand/sales | NOT YET TESTED |
-| Stock-movement facts and movement/stock-in aggregates | NOT YET TESTED |
-| Overall transformation acceptance | PENDING IMPLEMENTATION |
+| Product and order dimensions | Synthetic tests; live approved package not run |
+| Inventory snapshot facts | Synthetic tests; source inventory data availability and live package not verified |
+| Order-item facts and monthly demand/sales | Synthetic tests; production business status mapping and live package not approved |
+| Stock-movement facts and movement/stock-in aggregates | Synthetic tests; approved movement mapping and populated source data not verified |
+| Overall transformation acceptance | Per-package gate implemented; no production/business acceptance claimed |
 
-Update this template only after an actual run; do not label unexecuted checks `PASS`.
+Update this summary only with actual run evidence. Synthetic test results do not establish client-data or business acceptance.
 
 ## 11. Common Transformation Problems and Mitigation
 

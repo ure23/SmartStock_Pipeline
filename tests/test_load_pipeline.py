@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from smartstock_pipeline.load_pipeline import DATASETS, LoadError, validate_handover
+from smartstock_pipeline.load_pipeline import DATASETS, REQUIRED_COLUMNS, LoadError, validate_handover
 
 
 class LoadHandoverTests(unittest.TestCase):
@@ -68,6 +68,13 @@ class LoadHandoverTests(unittest.TestCase):
         self.assertEqual(counts["dim_product"], 1)
         self.assertEqual(counts["dim_order"], 0)
         self.assertEqual(len(digest), 64)
+
+    def test_required_field_contract_covers_only_declared_dataset_columns(self) -> None:
+        declared = {dataset.name: set(dataset.columns) for dataset in DATASETS}
+        self.assertEqual(set(REQUIRED_COLUMNS), set(declared))
+        for dataset, required in REQUIRED_COLUMNS.items():
+            self.assertTrue(required)
+            self.assertTrue(set(required) <= declared[dataset], dataset)
 
     def test_unapproved_or_incremental_snapshot_is_rejected(self) -> None:
         acceptance = json.loads((self.root / "acceptance.json").read_text())

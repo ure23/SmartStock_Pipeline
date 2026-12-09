@@ -3,6 +3,40 @@
 CREATE SCHEMA IF NOT EXISTS warehouse;
 CREATE SCHEMA IF NOT EXISTS pipeline_audit;
 
+-- Durable loader audit. Apply as the database owner; grant the loader role
+-- USAGE on pipeline_audit and the required DML permissions separately.
+CREATE TABLE IF NOT EXISTS pipeline_audit.load_runs (
+    load_run_id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL,
+    transformation_run_id TEXT NOT NULL,
+    manifest_sha256 CHAR(64) NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('STARTED', 'SUCCESS', 'FAILED', 'SKIPPED_DUPLICATE')),
+    started_at TIMESTAMPTZ NOT NULL,
+    ended_at TIMESTAMPTZ,
+    duration_ms BIGINT CHECK (duration_ms IS NULL OR duration_ms >= 0),
+    validation_report JSONB NOT NULL DEFAULT '[]'::jsonb,
+    error_code TEXT,
+    error_message TEXT
+);
+CREATE TABLE IF NOT EXISTS pipeline_audit.load_table_log (
+    load_run_id TEXT NOT NULL REFERENCES pipeline_audit.load_runs(load_run_id) ON DELETE CASCADE,
+    table_name TEXT NOT NULL,
+    records_received BIGINT NOT NULL CHECK (records_received >= 0),
+    records_loaded BIGINT NOT NULL CHECK (records_loaded >= 0),
+    records_inserted BIGINT NOT NULL CHECK (records_inserted >= 0),
+    records_updated BIGINT NOT NULL CHECK (records_updated >= 0),
+    records_deleted BIGINT NOT NULL CHECK (records_deleted >= 0),
+    status TEXT NOT NULL CHECK (status IN ('SUCCESS', 'FAILED', 'SKIPPED_DUPLICATE')),
+    PRIMARY KEY (load_run_id, table_name)
+);
+CREATE TABLE IF NOT EXISTS pipeline_audit.committed_batches (
+    batch_id TEXT PRIMARY KEY,
+    manifest_sha256 CHAR(64) NOT NULL,
+    transformation_run_id TEXT NOT NULL,
+    load_run_id TEXT NOT NULL UNIQUE REFERENCES pipeline_audit.load_runs(load_run_id),
+    committed_at TIMESTAMPTZ NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS warehouse.dim_product (
     product_id INTEGER PRIMARY KEY,
     product_name TEXT NOT NULL CHECK (btrim(product_name) <> ''),

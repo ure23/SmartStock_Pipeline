@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -47,6 +48,18 @@ DATASETS: tuple[Dataset, ...] = (
 DATASET_BY_NAME = {item.name: item for item in DATASETS}
 MANIFEST_NAME = "manifest.json"
 ACCEPTANCE_NAME = "acceptance.json"
+AUDIT_TABLES = ("load_runs", "load_table_log", "committed_batches")
+REQUIRED_COLUMNS = {
+    "dim_product": ("product_id", "product_name", "unit_price"),
+    "dim_order": ("order_id", "order_date", "order_status"),
+    "fact_order_item": ("order_item_id", "order_id", "product_id", "order_date", "order_status", "quantity", "unit_price", "line_amount"),
+    "fact_inventory_snapshot": ("inventory_id", "product_id", "quantity_on_hand"),
+    "fact_stock_movement": ("movement_id", "product_id", "movement_date", "movement_month", "movement_year", "movement_direction", "quantity"),
+    "agg_monthly_product_demand": ("order_month", "product_id", "quantity_sold"),
+    "agg_monthly_order_sales": ("order_month", "order_count", "sales_amount"),
+    "agg_monthly_product_movement": ("movement_month", "product_id", "quantity_in", "quantity_out"),
+    "agg_annual_stock_in": ("movement_year", "product_id", "quantity_in"),
+}
 
 
 def _sha256(path: Path) -> str:
@@ -144,6 +157,117 @@ def _assert_target_schema(cursor: psycopg.Cursor[Any]) -> None:
     missing = sorted(set(DATASET_BY_NAME) - existing)
     if missing:
         raise LoadError("Warehouse target tables are missing: " + ", ".join(missing))
+    for dataset in DATASETS:
+        rows = cursor.execute(
+            """SELECT column_name, data_type, character_maximum_length,
+                      numeric_precision, numeric_scale
+               FROM information_schema.columns
+               WHERE table_schema = 'warehouse' AND table_name = %s""",
+            (dataset.name,),
+        ).fetchall()
+        actual = {row[0] for row in rows}
+        expected = set(dataset.columns) | {"batch_id", "loaded_at"}
+        if actual != expected:
+            raise LoadError(f"Warehouse column contract mismatch for {dataset.name}")
+        actual_by_name = {row[0]: row[1:] for row in rows}
+        definitions = {part.split(" ", 1)[0]: part.split(" ", 1)[1]
+                       for part in dataset.definition.split(", ")}
+        definitions.update({"batch_id": "TEXT", "loaded_at": "TIMESTAMPTZ"})
+        for column, definition in definitions.items():
+            info = actual_by_name[column]
+            if definition == "INTEGER":
+                valid = info[0] == "integer"
+            elif definition == "TEXT":
+                valid = info[0] == "text"
+            elif definition == "DATE":
+                valid = info[0] == "date"
+            elif definition == "TIMESTAMP":
+                valid = info[0] == "timestamp without time zone"
+            elif definition == "TIMESTAMPTZ":
+                valid = info[0] == "timestamp with time zone"
+            elif definition.startswith("NUMERIC("):
+                valid = (info[0] == "numeric" and info[2:4] == (12, 2))
+            elif definition.startswith("CHAR("):
+                valid = info[0] == "character" and info[1] == 7
+            else:
+                valid = False
+            if not valid:
+                raise LoadError(f"Warehouse type contract mismatch for {dataset.name}.{column}")
+
+
+def _assert_audit_schema(cursor: psycopg.Cursor[Any]) -> None:
+    rows = cursor.execute(
+        """SELECT table_name FROM information_schema.tables
+           WHERE table_schema = 'pipeline_audit' AND table_type = 'BASE TABLE'"""
+    ).fetchall()
+    missing = sorted(set(AUDIT_TABLES) - {row[0] for row in rows})
+    if missing:
+        raise LoadError("Pipeline audit tables are missing; apply db/warehouse_schema.sql")
+
+
+def _audit_table_counts(cursor: psycopg.Cursor[Any], run_id: str, counts: dict[str, int], *, status: str) -> None:
+    for name, count in counts.items():
+        cursor.execute(
+            """INSERT INTO pipeline_audit.load_table_log
+               (load_run_id, table_name, records_received, records_loaded,
+                records_inserted, records_updated, records_deleted, status)
+               VALUES (%s, %s, %s, 0, 0, 0, 0, %s)""",
+            (run_id, name, count, status),
+        )
+
+
+def _assert_permissions(cursor: psycopg.Cursor[Any]) -> None:
+    for label, query in (
+        ("temporary-table", "SELECT has_database_privilege(current_user, current_database(), 'TEMP')"),
+        ("warehouse-schema", "SELECT has_schema_privilege(current_user, 'warehouse', 'USAGE')"),
+        ("audit-schema", "SELECT has_schema_privilege(current_user, 'pipeline_audit', 'USAGE')"),
+    ):
+        if not cursor.execute(query).fetchone()[0]:
+            raise LoadError(f"Loader lacks required {label} permission")
+    for dataset in DATASETS:
+        table_name = "warehouse." + dataset.name
+        for privilege in ("SELECT", "INSERT", "DELETE"):
+            if not cursor.execute("SELECT has_table_privilege(current_user, %s, %s)",
+                                  (table_name, privilege)).fetchone()[0]:
+                raise LoadError(f"Loader lacks required warehouse {privilege} permission")
+    for table_name, privileges in (
+        ("pipeline_audit.load_runs", ("SELECT", "INSERT", "UPDATE")),
+        ("pipeline_audit.load_table_log", ("INSERT",)),
+        ("pipeline_audit.committed_batches", ("SELECT", "INSERT")),
+    ):
+        for privilege in privileges:
+            if not cursor.execute("SELECT has_table_privilege(current_user, %s, %s)",
+                                  (table_name, privilege)).fetchone()[0]:
+                raise LoadError(f"Loader lacks required audit {privilege} permission")
+
+
+def _change_counts(cursor: psycopg.Cursor[Any], dataset: Dataset, incoming: int) -> dict[str, int]:
+    target = sql.Identifier("warehouse", dataset.name)
+    stage = sql.Identifier("stage_" + dataset.name)
+    join = sql.SQL(" AND ").join(
+        sql.SQL("target.{} = staged.{}").format(sql.Identifier(key), sql.Identifier(key))
+        for key in dataset.primary_key
+    )
+    matched = cursor.execute(
+        sql.SQL("SELECT COUNT(*) FROM {} target JOIN {} staged ON {}").format(target, stage, join)
+    ).fetchone()[0]
+    previous = cursor.execute(sql.SQL("SELECT COUNT(*) FROM {}").format(target)).fetchone()[0]
+    non_keys = [column for column in dataset.columns if column not in dataset.primary_key]
+    if non_keys:
+        changed = sql.SQL(" OR ").join(
+            sql.SQL("target.{} IS DISTINCT FROM staged.{}").format(sql.Identifier(column), sql.Identifier(column))
+            for column in non_keys
+        )
+        updated = cursor.execute(
+            sql.SQL("SELECT COUNT(*) FROM {} target JOIN {} staged ON {} WHERE {}").format(
+                target, stage, join, changed
+            )
+        ).fetchone()[0]
+    else:
+        updated = 0
+    return {"records_inserted": incoming - matched,
+            "records_updated": updated,
+            "records_deleted": previous - matched}
 
 
 def _validate_rows(cursor: psycopg.Cursor[Any], run_id: str) -> None:
@@ -158,6 +282,14 @@ def _validate_rows(cursor: psycopg.Cursor[Any], run_id: str) -> None:
         null_predicate = sql.SQL(" OR ").join(sql.SQL("{} IS NULL").format(sql.Identifier(col)) for col in dataset.primary_key)
         if cursor.execute(sql.SQL("SELECT 1 FROM {} WHERE {} LIMIT 1").format(table, null_predicate)).fetchone():
             raise LoadError(f"Null primary key in {dataset.name}")
+        required_non_pk = [column for column in REQUIRED_COLUMNS[dataset.name]
+                           if column not in dataset.primary_key]
+        if required_non_pk:
+            required_nulls = sql.SQL(" OR ").join(
+                sql.SQL("{} IS NULL").format(sql.Identifier(column)) for column in required_non_pk
+            )
+            if cursor.execute(sql.SQL("SELECT 1 FROM {} WHERE {} LIMIT 1").format(table, required_nulls)).fetchone():
+                raise LoadError(f"Required field is null in {dataset.name}")
         for col, parent, parent_col in dataset.foreign_keys:
             missing = cursor.execute(
                 sql.SQL("SELECT 1 FROM {} child LEFT JOIN {} parent ON child.{} = parent.{} WHERE child.{} IS NOT NULL AND parent.{} IS NULL LIMIT 1").format(
@@ -189,64 +321,153 @@ def load_pipeline(input_dir: Path, *, config: DatabaseConfig | None = None) -> d
     manifest, paths, counts, manifest_digest = validate_handover(input_dir)
     run_id = "LOAD-" + str(uuid.uuid4())
     batch_id = manifest["batch_id"]
-    inserted = {name: counts[name] for name in DATASET_BY_NAME}
+    transformation_run_id = manifest["run_id"]
+    started_at = datetime.now(timezone.utc)
+    started_clock = time.monotonic()
     connection = connect(config)
+    run_registered = False
+    report: list[dict[str, Any]] = []
     try:
+        # Persist STARTED independently so the load transaction can roll back
+        # without losing the final failure record.
         with connection.transaction():
             with connection.cursor() as cursor:
-                _assert_target_schema(cursor)
+                _assert_audit_schema(cursor)
+                cursor.execute(
+                    """INSERT INTO pipeline_audit.load_runs
+                       (load_run_id, batch_id, transformation_run_id, manifest_sha256,
+                        status, started_at) VALUES (%s, %s, %s, %s, 'STARTED', %s)""",
+                    (run_id, batch_id, transformation_run_id, manifest_digest, started_at),
+                )
+        run_registered = True
+
+        skipped = False
+        with connection.transaction():
+            with connection.cursor() as cursor:
                 cursor.execute("SELECT pg_advisory_xact_lock(hashtext('smartstock_pipeline:warehouse_load'))")
-                for dataset in DATASETS:
-                    stage_name = "stage_" + dataset.name
-                    cursor.execute(sql.SQL("CREATE TEMP TABLE {} ({}) ON COMMIT DROP").format(
-                        sql.Identifier(stage_name), sql.SQL(dataset.definition)
-                    ))
-                # PostgreSQL COPY is explicit about columns and ordering, never \\copy interpolation.
-                for dataset in DATASETS:
-                    target = sql.SQL("COPY {} ({}) FROM STDIN WITH (FORMAT CSV, HEADER TRUE)").format(
-                        sql.Identifier("stage_" + dataset.name),
-                        sql.SQL(", ").join(sql.Identifier(col) for col in dataset.columns),
-                    )
-                    with cursor.copy(target) as copy, paths[dataset.name].open("rb") as source:
-                        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                            copy.write(chunk)
-                _validate_rows(cursor, run_id)
-                # Child tables before dimensions: dimensions are replaced only after dependents.
-                for dataset in reversed(DATASETS[2:]):
-                    cursor.execute(sql.SQL("DELETE FROM {}.{}").format(sql.Identifier("warehouse"), sql.Identifier(dataset.name)))
-                for name in ("dim_product", "dim_order"):
-                    cursor.execute(sql.SQL("DELETE FROM {}.{}").format(sql.Identifier("warehouse"), sql.Identifier(name)))
-                for dataset in DATASETS:
-                    target_cols = sql.SQL(", ").join([*(sql.Identifier(c) for c in dataset.columns), sql.Identifier("batch_id"), sql.Identifier("loaded_at")])
-                    select_cols = sql.SQL(", ").join(sql.Identifier(c) for c in dataset.columns)
+                _assert_target_schema(cursor)
+                _assert_permissions(cursor)
+                existing = cursor.execute(
+                    "SELECT manifest_sha256 FROM pipeline_audit.committed_batches WHERE batch_id = %s FOR UPDATE",
+                    (batch_id,),
+                ).fetchone()
+                if existing:
+                    if existing[0].strip() != manifest_digest:
+                        raise LoadError("Batch ID is already committed with a different manifest; use a new correction batch ID")
+                    skipped = True
+                    report.append({"check_id": "L-PRE-08", "result": "PASS", "detail": "identical committed batch skipped"})
                     cursor.execute(
-                        sql.SQL("INSERT INTO {}.{} ({}) SELECT {}, %s, CURRENT_TIMESTAMP FROM {}").format(
-                            sql.Identifier("warehouse"), sql.Identifier(dataset.name), target_cols,
-                            select_cols, sql.Identifier("stage_" + dataset.name)
-                        ),
-                        (batch_id,),
+                        """UPDATE pipeline_audit.load_runs SET status = 'SKIPPED_DUPLICATE',
+                           ended_at = %s, duration_ms = %s, validation_report = %s::jsonb
+                           WHERE load_run_id = %s""",
+                        (datetime.now(timezone.utc), int((time.monotonic() - started_clock) * 1000),
+                         json.dumps(report), run_id),
                     )
-                    actual = cursor.execute(sql.SQL("SELECT COUNT(*) FROM {}.{}").format(sql.Identifier("warehouse"), sql.Identifier(dataset.name))).fetchone()[0]
-                    if actual != counts[dataset.name]:
-                        raise LoadError(f"Post-load row count mismatch for {dataset.name}")
-                # Compare staged and target business values in both directions, excluding loader metadata.
-                for dataset in DATASETS:
-                    cols = sql.SQL(", ").join(sql.Identifier(c) for c in dataset.columns)
-                    mismatch = cursor.execute(sql.SQL(
-                        "SELECT EXISTS ((SELECT {} FROM {} EXCEPT SELECT {} FROM warehouse.{}) UNION ALL (SELECT {} FROM warehouse.{} EXCEPT SELECT {} FROM {}))"
-                    ).format(cols, sql.Identifier("stage_" + dataset.name), cols, sql.Identifier(dataset.name), cols, sql.Identifier(dataset.name), cols, sql.Identifier("stage_" + dataset.name))).fetchone()[0]
-                    if mismatch:
-                        raise LoadError(f"Post-load value reconciliation failed for {dataset.name}")
+                    _audit_table_counts(cursor, run_id, counts, status="SKIPPED_DUPLICATE")
+                else:
+                    report.extend([
+                        {"check_id": "L-PRE-01", "result": "PASS", "detail": "database connection established"},
+                        {"check_id": "L-PRE-02", "result": "PASS", "detail": "required warehouse and audit permissions verified"},
+                        {"check_id": "L-PRE-03", "result": "PASS", "detail": "warehouse columns and incoming file contracts verified"},
+                        {"check_id": "L-PRE-05", "result": "PASS", "detail": "all nine checksummed cumulative datasets verified"},
+                        {"check_id": "L-PRE-06", "result": "PASS", "detail": "manifest counts match CSV rows"},
+                        {"check_id": "L-PRE-08", "result": "PASS", "detail": "batch not previously committed"},
+                    ])
+                    for dataset in DATASETS:
+                        stage_name = "stage_" + dataset.name
+                        cursor.execute(sql.SQL("CREATE TEMP TABLE {} ({}) ON COMMIT DROP").format(
+                            sql.Identifier(stage_name), sql.SQL(dataset.definition)
+                        ))
+                    for dataset in DATASETS:
+                        copy_query = sql.SQL("COPY {} ({}) FROM STDIN WITH (FORMAT CSV, HEADER TRUE)").format(
+                            sql.Identifier("stage_" + dataset.name),
+                            sql.SQL(", ").join(sql.Identifier(col) for col in dataset.columns),
+                        )
+                        with cursor.copy(copy_query) as copy, paths[dataset.name].open("rb") as source:
+                            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                                copy.write(chunk)
+                    _validate_rows(cursor, run_id)
+                    report.extend([
+                        {"check_id": "L-PRE-09", "result": "PASS", "detail": "staging key and required-value checks passed"},
+                        {"check_id": "L-PRE-10", "result": "PASS", "detail": "staging foreign-key checks passed"},
+                    ])
+
+                    changes = {dataset.name: _change_counts(cursor, dataset, counts[dataset.name]) for dataset in DATASETS}
+                    for dataset in reversed(DATASETS[2:]):
+                        cursor.execute(sql.SQL("DELETE FROM warehouse.{}").format(sql.Identifier(dataset.name)))
+                    for name in ("dim_product", "dim_order"):
+                        cursor.execute(sql.SQL("DELETE FROM warehouse.{}").format(sql.Identifier(name)))
+                    for dataset in DATASETS:
+                        target_cols = sql.SQL(", ").join(
+                            [*(sql.Identifier(c) for c in dataset.columns), sql.Identifier("batch_id"), sql.Identifier("loaded_at")]
+                        )
+                        select_cols = sql.SQL(", ").join(sql.Identifier(c) for c in dataset.columns)
+                        cursor.execute(
+                            sql.SQL("INSERT INTO warehouse.{} ({}) SELECT {}, %s, CURRENT_TIMESTAMP FROM {}").format(
+                                sql.Identifier(dataset.name), target_cols, select_cols, sql.Identifier("stage_" + dataset.name)
+                            ), (batch_id,),
+                        )
+                        actual = cursor.execute(sql.SQL("SELECT COUNT(*) FROM warehouse.{}").format(
+                            sql.Identifier(dataset.name))).fetchone()[0]
+                        if actual != counts[dataset.name]:
+                            raise LoadError(f"Post-load row count mismatch for {dataset.name}")
+                        cols = sql.SQL(", ").join(sql.Identifier(c) for c in dataset.columns)
+                        mismatch = cursor.execute(sql.SQL(
+                            "SELECT EXISTS ((SELECT {} FROM {} EXCEPT SELECT {} FROM warehouse.{}) UNION ALL (SELECT {} FROM warehouse.{} EXCEPT SELECT {} FROM {}))"
+                        ).format(cols, sql.Identifier("stage_" + dataset.name), cols, sql.Identifier(dataset.name),
+                                 cols, sql.Identifier(dataset.name), cols, sql.Identifier("stage_" + dataset.name))).fetchone()[0]
+                        if mismatch:
+                            raise LoadError(f"Post-load value reconciliation failed for {dataset.name}")
+                        report.append({"check_id": "L-POST-" + dataset.name, "result": "PASS",
+                                       "records_expected": counts[dataset.name], "records_actual": actual,
+                                       "business_values_match": True})
+                        cursor.execute(
+                            """INSERT INTO pipeline_audit.load_table_log
+                               (load_run_id, table_name, records_received, records_loaded,
+                                records_inserted, records_updated, records_deleted, status)
+                               VALUES (%s,%s,%s,%s,%s,%s,%s,'SUCCESS')""",
+                            (run_id, dataset.name, counts[dataset.name], actual,
+                             changes[dataset.name]["records_inserted"], changes[dataset.name]["records_updated"],
+                             changes[dataset.name]["records_deleted"]),
+                        )
+                    cursor.execute(
+                        """INSERT INTO pipeline_audit.committed_batches
+                           (batch_id, manifest_sha256, transformation_run_id, load_run_id, committed_at)
+                           VALUES (%s, %s, %s, %s, %s)""",
+                        (batch_id, manifest_digest, transformation_run_id, run_id, datetime.now(timezone.utc)),
+                    )
+                    cursor.execute(
+                        """UPDATE pipeline_audit.load_runs SET status = 'SUCCESS', ended_at = %s,
+                           duration_ms = %s, validation_report = %s::jsonb WHERE load_run_id = %s""",
+                        (datetime.now(timezone.utc), int((time.monotonic() - started_clock) * 1000),
+                         json.dumps(report), run_id),
+                    )
         return {
-            "run_id": run_id,
-            "batch_id": batch_id,
-            "transformation_run_id": manifest["run_id"],
+            "run_id": run_id, "batch_id": batch_id,
+            "transformation_run_id": transformation_run_id,
             "manifest_sha256": manifest_digest,
-            "status": "SUCCESS",
-            "records_loaded": inserted,
+            "status": "SKIPPED_DUPLICATE" if skipped else "SUCCESS",
+            "records_loaded": {name: 0 if skipped else counts[name] for name in DATASET_BY_NAME},
+            "validation_report": report,
         }
-    except Exception:
-        # Connection context rolls back. Re-raise without logging input rows or secrets.
+    except Exception as exc:
+        if run_registered:
+            # Do not persist driver exception text: it can contain row values or
+            # server details. Error class and a generic reason are sufficient.
+            try:
+                with connection.transaction():
+                    with connection.cursor() as cursor:
+                        cursor.execute(
+                            """UPDATE pipeline_audit.load_runs SET status = 'FAILED', ended_at = %s,
+                               duration_ms = %s, validation_report = %s::jsonb,
+                               error_code = %s, error_message = %s WHERE load_run_id = %s""",
+                            (datetime.now(timezone.utc), int((time.monotonic() - started_clock) * 1000),
+                             json.dumps(report + [{"check_id": "LOAD", "result": "FAIL"}]),
+                             type(exc).__name__, "Load did not commit; inspect restricted database diagnostics.", run_id),
+                        )
+                        _audit_table_counts(cursor, run_id, counts, status="FAILED")
+            except Exception as audit_exc:
+                raise LoadError("Load failed and its audit failure record could not be persisted") from audit_exc
         raise
     finally:
         connection.close()

@@ -39,7 +39,8 @@ OUTPUT_HEADERS = {
     "agg_monthly_product_movement": ("movement_month", "product_id", "quantity_in", "quantity_out"),
     "agg_annual_stock_in": ("movement_year", "product_id", "quantity_in"),
 }
-RULE_VERSION = "stage2-v1"
+RULE_VERSION = "stage2-v2"
+DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY = 10
 
 class TransformationError(ValueError):
     """Input, configuration, or validation prevents a safe transformation."""
@@ -106,10 +107,10 @@ def _load_config(path: str | Path) -> dict[str, Any]:
     threshold = config["rejection_threshold"]
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 1:
         raise TransformationError("rejection_threshold must be an explicitly configured fraction from 0 to 1")
-    fast = config.get("fast_moving_min_monthly_quantity")
-    if fast is not None:
-        if isinstance(fast, bool) or not isinstance(fast, int) or fast < 1:
-            raise TransformationError("fast_moving_min_monthly_quantity must be null or a positive integer")
+    config.setdefault("fast_moving_min_monthly_quantity", DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY)
+    fast = config["fast_moving_min_monthly_quantity"]
+    if isinstance(fast, bool) or not isinstance(fast, int) or fast < 1:
+        raise TransformationError("fast_moving_min_monthly_quantity must be a positive integer")
     return config
 
 
@@ -433,9 +434,9 @@ def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, An
             annual_in[(year, product_id)] += quantity
         stats["records_accepted"]["stock_movements"] += 1
 
-    fast_threshold = config.get("fast_moving_min_monthly_quantity")
+    fast_threshold = config.get("fast_moving_min_monthly_quantity", DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY)
     for (month, product_id), quantity in sorted(demand.items()):
-        classification = None if fast_threshold is None else ("FAST_MOVING" if quantity >= fast_threshold else "SLOW_MOVING")
+        classification = "FAST_MOVING" if quantity >= fast_threshold else "SLOW_MOVING"
         outputs["agg_monthly_product_demand"].append({"order_month": month, "product_id": int(product_id),
             "quantity_sold": quantity, "movement_class": classification})
     outputs["agg_monthly_order_sales"] = [
@@ -956,6 +957,7 @@ def _execute_transformation(input_dir: str | Path, output_dir: str | Path, confi
             "input_row_counts": input_counts, "deletion_row_counts": deletion_counts,
             "batch_rejected_rows": stats["batch_rejected_rows"],
             "rejection_threshold": config["rejection_threshold"],
+            "fast_moving_min_monthly_quantity": config["fast_moving_min_monthly_quantity"],
             "log_directory": str(log_directory), "event_log": str(log_directory / "events.jsonl"),
             "output_manifest": output_files, "created_at": ended.isoformat()}
         manifest_path = stage / "manifest.json"

@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from smartstock_pipeline.transform import (
     OUTPUT_HEADERS,
+    DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY,
     TransformationError,
     _load_config,
     _apply_package,
@@ -60,6 +61,38 @@ class TransformUnitTests(unittest.TestCase):
             os.chmod(path, 0o600)
             with self.assertRaises(TransformationError):
                 _load_config(path)
+
+    def test_config_uses_adopted_fast_moving_threshold_and_rejects_null(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            config = {
+                "reporting_timezone": "Asia/Manila",
+                "source_timezone": "Asia/Manila",
+                "order_status_map": {"delivered": "DELIVERED"},
+                "eligible_sales_statuses": ["DELIVERED"],
+                "movement_type_map": {},
+                "rejection_threshold": 0.1,
+            }
+            path.write_text(json.dumps(config))
+            os.chmod(path, 0o600)
+            self.assertEqual(_load_config(path)["fast_moving_min_monthly_quantity"],
+                             DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY)
+
+            config["fast_moving_min_monthly_quantity"] = None
+            path.write_text(json.dumps(config))
+            os.chmod(path, 0o600)
+            with self.assertRaisesRegex(TransformationError, "positive integer"):
+                _load_config(path)
+
+    def test_fast_moving_classification_uses_inclusive_monthly_threshold(self):
+        config = {**self.config, "fast_moving_min_monthly_quantity": DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY}
+        self.state["order_items"]["100"]["quantity"] = "9"
+        outputs, _stats, _quarantine = _transform(self.state, config)
+        self.assertEqual(outputs["agg_monthly_product_demand"][0]["movement_class"], "SLOW_MOVING")
+
+        self.state["order_items"]["100"]["quantity"] = "10"
+        outputs, _stats, _quarantine = _transform(self.state, config)
+        self.assertEqual(outputs["agg_monthly_product_demand"][0]["movement_class"], "FAST_MOVING")
 
     def test_transform_outputs_and_reconciles_business_metrics(self):
         outputs, stats, quarantine = _transform(self.state, self.config)
@@ -294,6 +327,7 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual(profile_findings["P-01"]["affected_count"], 1)
             self.assertEqual(profile_findings["P-01c"]["affected_count"], 1)
             manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["fast_moving_min_monthly_quantity"], DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY)
             self.assertEqual(manifest["rules_applied"], {"C-01": 2})
             self.assertEqual(manifest["records_modified"], {
                 "products_materials": 1, "inventory": 0, "orders": 1,

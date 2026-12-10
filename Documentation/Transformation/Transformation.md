@@ -179,11 +179,11 @@ Rule-linked cleaning, rejection, and metric-exclusion counts are recorded in the
 | **B-08 Monthly movement summary** | `fact_stock_movement.movement_month`, `product_id`, `movement_direction`, `quantity` | Sum quantities by month/product/direction | `agg_monthly_product_movement.quantity_in`, `.quantity_out` | Monthly inventory-movement monitoring |
 | **B-09 Annual stock-in** | `fact_stock_movement.movement_year`, `product_id`, `movement_direction`, `quantity` | Sum **IN** quantities by year/product | `agg_annual_stock_in.quantity_in` | Monitor inward materials; **not verified purchase volume** |
 | **B-10 Stock level** | `inventory.quantity_on_hand`, `inventory.reorder_level` | If quantity = 0 → `OUT_OF_STOCK`; otherwise if a valid reorder level is absent → `UNCLASSIFIED`; otherwise if quantity <= configured reorder level → `LOW_STOCK`; else → `IN_STOCK` | `fact_inventory_snapshot.stock_level` | Consistent stock-level monitoring; confirm threshold in app configuration |
-| **B-11 Fast/slow classification** | `agg_monthly_product_demand.quantity_sold` | Compare monthly quantity sold with **documented, approved threshold**; report no-sales separately if defined | `agg_monthly_product_demand.movement_class` | Classify demand velocity, **not current stock quantity** |
+| **B-11 Fast/slow classification** | `agg_monthly_product_demand.quantity_sold` | Compare eligible monthly quantity sold per product with the adopted default of **10 units**; `>= 10` is `FAST_MOVING`, `< 10` is `SLOW_MOVING` | `agg_monthly_product_demand.movement_class` | Classify demand velocity, **not current stock quantity**; quantity uses the product's configured unit |
 
 **Sales eligibility rule:** The source extraction contract lists `orders.status` but does not establish the source's definitive completed/paid/cancelled status codes. An order with a missing/invalid `total_amount` must not contribute an assumed zero or line-derived value to monthly sales. Before implementing B-05 and B-06, the developer must document which order statuses count as realized sales. Until confirmed, outputs may be produced as **provisional order-activity summaries** but must not be presented as verified completed sales. Record exclusions by reason and status. No status code is invented in this document.
 
-**Threshold for fast/slow movement:** The business must approve a measurable classification basis (for example, a defined quantity-sold threshold or ranking within an established monthly product population). Until approved, leave `movement_class` null or `UNCLASSIFIED`; do not invent a threshold or label a stock-out as a fast seller.
+**Fast/slow threshold decision (2026-12-10):** Use **10 units sold per product per calendar month** as the project default, consistent with the configurable default shown by the SmartStock Capstone analytics UI. The comparison is inclusive: 10 or more eligible units is `FAST_MOVING`; fewer than 10 is `SLOW_MOVING`. The configured unit is product-specific; quantities across unlike units are not combined. A product-month with no eligible sales is absent from the current demand aggregate and is not labeled slow. An intentional policy change requires an explicitly approved configuration update; this threshold is a project decision, not evidence of client data or business acceptance.
 
 **Annual purchased-materials limitation:** The available Stage 1 columns identify `movement_type` and `quantity` but do not by themselves prove which incoming movements were supplier purchases. `agg_annual_stock_in` is a defensible current output. To satisfy the separate SmartStock objective of annual **purchased materials**, the project must confirm that an existing movement code specifically identifies purchases or add an approved purchase transaction/source field through a revised extraction contract. Do not relabel all stock-in as purchases.
 
@@ -262,7 +262,7 @@ Every output column in Section 6.1 is present in the implementation's ordered CS
 | `agg_monthly_product_demand` | `order_month` | Month of qualified `dim_order.order_date` | B-04, B-05 |
 | `agg_monthly_product_demand` | `product_id` | `fact_order_item.product_id` | B-05 |
 | `agg_monthly_product_demand` | `quantity_sold` | Sum `fact_order_item.quantity` for eligible orders per month/product | B-05 |
-| `agg_monthly_product_demand` | `movement_class` | Monthly quantity sold classified using approved fast/slow threshold | B-11 |
+| `agg_monthly_product_demand` | `movement_class` | Monthly quantity sold classified using the 10-unit-per-product-month default; policy value is also recorded in `manifest.json` | B-11 |
 | `agg_monthly_order_sales` | `order_month` | Month of eligible `dim_order.order_date` | B-04, B-06 |
 | `agg_monthly_order_sales` | `order_count` | Count distinct eligible `dim_order.order_id` for the month | B-06 |
 | `agg_monthly_order_sales` | `sales_amount` | Sum eligible `dim_order.reported_total_amount` **once per order** | B-06 |
@@ -298,7 +298,7 @@ Validate the input filenames, required columns, key relationships, and convertib
 
 **Reconciliation details:** For latest-state merging, account for incoming unique inserts, updates that replace existing keyed records, unchanged replays, duplicates, and quarantined input rows separately; do not label a valid update as a second sale. Do not use `input_rows = output_aggregate_rows + rejected_rows` for grouped outputs. Instead reconcile eligible contributing source/fact rows and quantity/amount totals, because many items intentionally produce one aggregate row. For joins, validate the parent key uniqueness and join row cardinality. Filtered-out records are counted by status and reason; cleaning modifications are counted separately as `records_modified`, not rejected.
 
-**Verification evidence:** synthetic profile/package tests cover value-free counts, percentages, all five tables, rule IDs, and no-source-value serialization. A synthetic approved package exercises the output manifest and checks V-01 through V-11; the current repository suite passed 99 tests on 2026-12-10. No client-derived package was transformed, so actual batch counts, client profiling, and business acceptance remain unverified.
+**Verification evidence:** synthetic profile/package tests cover value-free counts, percentages, all five tables, rule IDs, and no-source-value serialization. A synthetic approved package exercises the output manifest and checks V-01 through V-11; the current repository suite passed 101 tests on 2026-12-10. Fast/slow classification is covered at the 9/10-unit boundary. No client-derived package was transformed, so actual batch counts, client profiling, and business acceptance remain unverified.
 
 ## 8. Transformation Metadata and Log Specification
 
@@ -428,7 +428,9 @@ The transformation implementation and its synthetic tests are in place. Current 
 - [ ] Confirm the business-approved order-status/movement mappings and source/reporting timezone for client data.
 - [x] Implement the profiler and document synthetic fixture counts/percentages; run it on a client batch only after authorization and approved configuration.
 - [x] Implement and synthetically test cleaning, standardization, joins, derived columns, and aggregates.
-- [ ] Approve sales eligibility, fast/slow classification threshold, and rejection threshold.
+- [ ] Confirm client-source sales eligibility/status mappings.
+- [x] Adopt the 10-unit-per-product-month fast/slow classification default; synthetic boundary test covers 9 vs. 10 units.
+- [ ] Approve the rejection threshold for client-data acceptance.
 - [ ] Verify whether source movements distinguish purchases from other stock-in movements.
 - [x] Exercise V-01–V-11 on synthetic packages; validate and retain evidence for an authorized actual batch separately.
 - [x] Generate a synthetic output package for Stage 3 contract verification; an approved client-data handover remains unverified.

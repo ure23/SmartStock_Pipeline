@@ -139,7 +139,7 @@ Use `--csv-only` when no database connection is needed; it skips live-schema and
 
 ## Stage 2 transformation
 
-`smartstock_pipeline.transform` consumes only a Stage 1 handover directory whose manifest, acceptance record, readiness marker, successful run log, CSV contracts, and run IDs agree. It does not query the Stage 1 database. The approved configuration and cumulative reference-state directory are mandatory inputs; business status mappings, movement mappings, time zones, and rejection threshold are never guessed. The fast-moving threshold is optional; without an approved configured value the movement class remains unclassified. Use only owner-restricted configuration/state/output locations and synthetic fixtures for development.
+`smartstock_pipeline.transform` consumes only a Stage 1 handover directory whose manifest, acceptance record, readiness marker, successful run log, CSV contracts, and run IDs agree. It does not query the Stage 1 database. The approved configuration and cumulative reference-state directory are mandatory inputs; business status mappings, movement mappings, time zones, and rejection threshold are explicitly configured. Fast/slow demand classification defaults to **10 units sold per product per month** (`FAST_MOVING` at or above 10; otherwise `SLOW_MOVING`) and can be changed only through an explicitly approved policy update. A product-month with no eligible sales is not emitted by the current demand aggregate. Use only owner-restricted configuration/state/output locations and synthetic fixtures for development.
 
 ```sh
 python -m smartstock_pipeline.transform \

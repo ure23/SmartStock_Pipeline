@@ -15,7 +15,7 @@ The objective of this stage is to transform validated Stage 1 handover datasets 
 
 ### 1.1 Input Source
 
-Stage 2 receives the **validated handover output** of Stage 1, rather than querying the SmartStock source database again. A processable batch contains the five table CSVs, `deletions.csv` tombstones, `extraction_metadata.json`, and a valid `handover_ready.json`. The first batch is a full baseline; subsequent table CSVs contain only new/changed rows, so Stage 2 must apply updates by primary key and apply tombstones to its cumulative reference state. Stage 2 must ignore any directory without the marker or whose marker run ID does not match its manifest.
+Stage 2 receives the **validated handover output** of Stage 1, rather than querying the SmartStock source database again. A processable batch contains the five table CSVs, `deletions.csv` tombstones, `extraction_metadata.json`, `acceptance.json`, the matching `handover_ready.json`, and the referenced successful restricted Stage 1 run log. The first batch is a full baseline; subsequent table CSVs contain only new/changed rows, so Stage 2 applies updates by primary key and tombstones to cumulative reference state. Stage 2 requires matching run IDs and `APPROVED` acceptance in the metadata, acceptance record, and ready marker; incomplete or inconsistent packages fail closed.
 
 | Validated Stage 1 dataset | Fields expected from extraction contract | Use in transformation |
 | --- | --- | --- |
@@ -39,7 +39,8 @@ Stage 2 receives the **validated handover output** of Stage 1, rather than query
       stock_movements.csv
       deletions.csv
       extraction_metadata.json
-      handover_ready.json
+      acceptance.json
+      handover_ready.json       # only for approved batches
   logs/
 ```
 
@@ -87,7 +88,20 @@ Because an incremental `order_items` file may not contain its parent `orders` ro
 
 ## 2. Data Profiling and Issue Identification
 
-Before executing any cleaning rule, Stage 2 profiles the validated CSV batch and cumulative state and writes a restricted `profile_report.json`. The report contains per-table row and duplicate-primary-key counts, per-column null/distinct/format counts and percentages, and rule-linked findings with affected and total record counts and percentages. It profiles missing values, invalid formats, negative/invalid quantities and prices, and unmatched foreign keys without copying source cell values; illustrative examples are explicitly marked synthetic. Duplicate primary keys in an input batch are rejected fail-closed before transformation, and approved Stage 1 handovers have already passed duplicate-key validation. Synthetic fixtures are covered by tests; no client-derived dataset has been profiled, so client-specific counts remain unknown.
+Before cleaning, Stage 2 profiles the incoming batch and cumulative reference state and writes a restricted `profile_report.json`. The report contains per-table row and duplicate-primary-key counts, per-column null/distinct/format counts and percentages, and rule-linked findings with affected and total record counts and percentages. It profiles missing values, invalid formats, domain issues, and unmatched foreign keys without copying source cell values; illustrative samples are generated synthetic values. Duplicate primary keys in an input batch fail closed. Approved Stage 1 handovers have already passed duplicate-key validation.
+
+**Current profiling evidence is synthetic only.** No client-derived Stage 2 package has been profiled, so the following test-fixture results are not estimates of client data and must not be reported as actual data-quality rates:
+
+| Synthetic fixture finding | Affected / total | Evidence |
+| --- | ---: | --- |
+| Product-name whitespace (`P-01`) | 1 / 1 (100%) | `test_profile_reports_rule_linked_aggregate_counts_without_source_samples` |
+| Blank product name / negative product price (`P-02`, `P-03`) | 1 / 1 each | `test_profile_reports_missing_formats_domain_issues_and_percentages_for_every_table` |
+| Invalid inventory quantity / orphan product (`P-05`, `P-06a`) | 1 / 1 each | Same synthetic profile test |
+| Invalid order date, unmapped status, negative total (`P-07`–`P-09`) | 1 / 2 each (50%) | Same synthetic profile test |
+| Fractional quantity, negative item price, missing order/product reference (`P-10`–`P-12b`) | 1 / 2 each (50%) | Same synthetic profile test |
+| Orphan movement product, unmapped movement type, zero quantity (`P-06b`, `P-13`, `P-14`) | 1 / 1 each | Same synthetic profile test |
+
+The tests also verify all five input tables are profiled, empty findings use zero counts, percentages are computed, and serialized reports do not contain the synthetic source values. Client-specific counts remain unknown pending approved business configuration and an authorized client-data run.
 
 | Table/column | Issue type | Example to investigate (illustrative) | Affected records | Planned treatment |
 | --- | --- | --- | --- | --- |
@@ -106,30 +120,30 @@ Before executing any cleaning rule, Stage 2 profiles the validated CSV batch and
 | `stock_movements.quantity` | Zero quantity or ambiguous negative sign | `0`, `-5` | **Pending profiling** | C-10 |
 | Dates/numerics in all CSVs | Conversion problems | `"not-a-date"`, `"12x"` | **Pending profiling** | S-01, S-02, S-03 |
 
-The implemented profiler must fill each “Pending profiling” field with a measured value in the form `affected_count / total_records (percent)`; if none are affected, write `0 / N (0%)`. Percent = `100 × affected_count / total_records`, with zero-row batches reported separately. Every activated C/S rule should correspond to a confirmed issue category or an explicitly labeled preventive validation check.
+When an approved client-data profile is run, replace each “Pending profiling” field with its measured value in the form `affected_count / total_records (percent)`; use `0 / N (0%)` when none are affected, and report zero-row batches separately. Percent = `100 × affected_count / total_records`. Every activated C/S rule should correspond to a confirmed issue category or an explicitly labeled preventive validation check.
 
 ## 3. Data Cleaning Rules
 
-All modifications, exclusions, duplicate resolutions, and rejections must be traceable by `rule_id`, input row key, batch ID, and reason. No record may be silently deleted.
+All cleaning modifications, metric exclusions, and rejections must be traceable by rule ID, source row key, batch ID, and reason. Duplicate primary keys are rejected by the Stage 1 gate and fail closed if they reach the Stage 2 input; Stage 2 does not choose a winning duplicate version or silently discard a row.
 
 | Rule ID / name | Target | Condition | Action | Justification |
 | --- | --- | --- | --- | --- |
 | **C-01 Trim text** | `products_materials.product_name`, `.category`; `orders.status`; `stock_movements.movement_type` | Leading or trailing whitespace | Trim whitespace; count modified rows | Avoid mismatches in display, grouping, and code matching |
 | **C-02 Required product name** | `products_materials.product_name` | Null or empty after trimming | Quarantine row; do not fabricate a name | Product dimension requires a meaningful label |
-| **C-03 Nonnegative product price** | `products_materials.unit_price` | Null, nonnumeric, or less than zero | Quarantine row and log | Avoid invalid price and business calculations |
-| **C-04 Duplicate key resolution** | Each table's source primary key | Duplicate within batch or merged incremental reference state | Keep the **latest reliably timestamped** version if a valid update timestamp exists; if conflicting records lack reliable ordering, quarantine conflict for manual review. Log all displaced/conflicting rows. | Prevent double counts and arbitrary overwrites |
-| **C-05 Valid inventory quantity** | `inventory.quantity_on_hand` | Null, nonnumeric, or negative | Quarantine record | Prevent invalid stock snapshots |
+| **C-03 Nonnegative product price/reorder level** | `products_materials.unit_price`, `.reorder_level` | Missing/invalid/negative price, invalid reorder level, or negative reorder level | Quarantine the product row; no default value is substituted | Avoid invalid price and stock-threshold calculations |
+| **C-04 Duplicate-key guard** | Each table's source primary key | Duplicate key in a Stage 2 input batch | Fail closed with a transformation error; do not select a “latest” record or publish partial output. Stage 1 already rejects duplicate input keys. | Prevent double counts and arbitrary overwrites |
+| **C-05 Valid inventory quantity/reorder level** | `inventory.quantity_on_hand`, `.reorder_level` | Missing/invalid/negative quantity or invalid/negative optional reorder level | Quarantine the inventory row; a missing reorder level is allowed and yields `UNCLASSIFIED` for a positive stock quantity | Prevent invalid stock snapshots without inventing a threshold |
 | **C-06 Orphan relationship** | `inventory.product_id`, `order_items.order_id` / `.product_id`, `stock_movements.product_id` | Linked parent ID absent from approved reference state | Try the approved reference snapshot; otherwise quarantine with missing-parent reason | Avoid invalid fact-to-dimension links |
 | **C-07 Missing/unrecognized order status** | `orders.status` | Blank or not found in configured allowed values | Quarantine pending source-code review | Do not assign a false business state |
-| **C-08 Positive order quantity** | `order_items.quantity` | Null, noninteger (if whole units), zero or negative | Quarantine unless valid fractional units are explicitly authorized in source contract | Preserve correct demand quantities |
+| **C-08 Positive order quantity** | `order_items.quantity` | Missing, invalid, fractional, zero, or negative value | Quarantine; the current contract accepts positive whole integers only | Preserve correct demand quantities |
 | **C-09 Valid order-item price** | `order_items.unit_price` | Null, nonnumeric, or negative | Quarantine | Prevent invented line amounts |
-| **C-10 Valid movement quantity** | `stock_movements.quantity` | Missing, nonnumeric, or zero; negative sign has undocumented meaning | Quarantine missing/invalid values; accept signed negative values only if the actual source convention is confirmed and normalized under B-07, otherwise hold for review | Prevent incorrect movement totals without assuming all source quantities are positive |
+| **C-10 Positive movement quantity** | `stock_movements.quantity` | Missing/invalid, zero, or negative value | Quarantine; current implementation accepts positive whole-number quantities only, while direction comes from the configured movement-type map | Avoid incorrect movement totals without assuming sign conventions |
 | **C-11 Invalid control characters** | Text fields | Unsupported control characters | Remove only non-meaningful control characters; keep ordinary printable and international characters; log changes | Maintain readable, safe structured output |
-| **C-12 Valid order total** | `orders.total_amount` | Null, invalid numeric representation, or negative amount | Quarantine for sales reporting or hold affected order for review; do not replace with the line sum by assumption | Recorded order total is the documented basis of monthly sales value |
+| **C-12 Valid order total** | `orders.total_amount` | Invalid representation or negative recorded total | Reject invalid/negative values. A missing total is allowed on the order dimension but that order is excluded from the sales-amount aggregate with a `B-06` audit reason; do not replace it with a line sum | Keep recorded order totals distinct from derived line amounts |
 
 **Missing-value policy:** Reject/quarantine rows when required identifiers, quantities, prices, valid dates, or required join references are missing; preserve nullable optional fields where the output contract allows them (for example, `stock_movements.reference_id`). Never replace unknown business facts with `0`, the current date, or an assumed status.
 
-**Duplicate policy:** Source IDs are the deduplication key: `product_id`, `inventory_id`, `order_id`, `order_item_id`, and `movement_id`. `products_materials.updated_at` and `inventory.last_updated` can help order versions; for tables without a reliable update timestamp in the documented handover, conflicting duplicate values must **not** be resolved by guessing which is newest. Exact identical duplicate copies can be collapsed with a logged duplicate count.
+**Duplicate-key policy:** Stage 1 validates unique primary keys before publishing an approved handover. Stage 2 applies new/changed records to cumulative state by source primary key and treats unchanged content as replay; any duplicate primary key in a CSV input batch is rejected before transformation. It does not select a “latest” conflicting duplicate or collapse duplicate copies. `records_duplicates_removed` is therefore zero for a valid approved package.
 
 ## 4. Standardization and Data Type Rules
 
@@ -138,9 +152,9 @@ All modifications, exclusions, duplicate resolutions, and rejections must be tra
 | **S-01 Date/time** | `orders.order_date`, `stock_movements.movement_date`, `products_materials.updated_at`, `inventory.last_updated` | CSV date/time strings | Valid date (`YYYY-MM-DD`) for `orders.order_date`; timestamp (`YYYY-MM-DD HH:MM:SS`) for PostgreSQL `TIMESTAMP`-based fields; include an offset only when the source actually provides a timezone-aware timestamp | Quarantine row and log parse error |
 | **S-02 Quantities** | `order_items.quantity`, `stock_movements.quantity`, `inventory.quantity_on_hand`, reorder levels | Numeric/text representation | `INTEGER` where whole units are required by source; no silent rounding of fractions | Quarantine invalid conversion |
 | **S-03 Monetary data** | Product/order-item prices, `orders.total_amount` | Numeric/text representation | `DECIMAL(12,2)` for recorded monetary fields; use fixed decimal arithmetic and `ROUND_HALF_UP` only when computing derived monetary amounts | Quarantine invalid conversion; review values exceeding precision |
-| **S-04 Order status** | `orders.status` | Source codes with possible spacing/case differences | Canonical values from a **verified source status mapping** (trim and normalize for lookup; preserve source code for lineage) | Quarantine unknown status |
-| **S-05 Stock movement type** | `stock_movements.movement_type` | Source code variants | Source-approved canonical `IN` / `OUT` values **only where meaning is verified** | Quarantine unmapped value |
-| **S-06 Product category** | `products_materials.category` | Category display text | Trim and apply approved category mapping; do not merge distinct categories by guesswork | Keep original and flag for review when mapping unavailable |
+| **S-04 Order status** | `orders.status` | Source codes | Trim whitespace, then apply the exact configured source-to-canonical map; no case folding is applied | Quarantine blank or unmapped status |
+| **S-05 Stock movement type** | `stock_movements.movement_type` | Source code variants | Trim whitespace, then apply the exact configured movement-type map to `IN` / `OUT`; no case folding is applied | Quarantine unmapped value; mapping meaning must be explicitly approved |
+| **S-06 Product category** | `products_materials.category` | Category display text | Trim whitespace and preserve the cleaned source category; no category remapping is implemented | Keep distinct source categories separate |
 | **S-07 Identifier formatting** | All source primary/foreign keys | CSV value (may be text or numeric) | INTEGER identifier consistent with Stage 1, without floating-point parsing or loss of precision | Quarantine missing/unparseable required IDs |
 
 **Time zone:** The business operates in the Philippines. A PostgreSQL `TIMESTAMP` value without a time zone must not be assigned a UTC or Manila offset by guesswork. Confirm source timestamp semantics first; then use one documented reporting timezone when deriving month/year, recorded in the transformation metadata.
@@ -151,7 +165,7 @@ All modifications, exclusions, duplicate resolutions, and rejections must be tra
 
 ## 5. Business Transformation Rules
 
-Business transformations run after cleaning and standardization. All rule-level output counts are recorded. Differentiate quantities **sold in order items** from **stock-outward movement** quantities; they are not automatically equivalent.
+Rule-linked cleaning, rejection, and metric-exclusion counts are recorded in the manifest/audits. Derived dataset totals are reconciled by V-08. Differentiate quantities **sold in order items** from **stock-outward movement** quantities; they are not automatically equivalent.
 
 | Rule ID | Input columns | Transformation logic | Output column/dataset | Business reason |
 | --- | --- | --- | --- | --- |
@@ -183,7 +197,7 @@ Business transformations run after cleaning and standardization. All rule-level 
 
 ### 6.1 Required Output Schemas
 
-The following are **proposed Stage 2 output structures** for downstream loading. `NOT NULL` applies to every column marked `required`; nullable values are marked `optional`. Types are logical/SQL target types and may be stored in CSV with a companion schema manifest.
+The following nine datasets are implemented Stage 2 CSV outputs. Column order is declared by `OUTPUT_HEADERS`; each `manifest.json` dataset entry records the filename, ordered columns, row count, and SHA-256 digest. Logical types below describe the values written by the transformer; they are not a separate SQL DDL contract.
 
 | Output table | Columns and target types | Keys / constraints |
 | --- | --- | --- |
@@ -209,7 +223,7 @@ The following are **proposed Stage 2 output structures** for downstream loading.
 
 ### 6.3 Source-to-Target Mapping
 
-Every proposed output column has a defined source, transformation, or aggregation. Source IDs remain `INTEGER`, consistent with the Stage 1 documented `INT` fields. All output schemas in Section 6.1 are logical contracts for the Load Stage; values should be verified against the actual Stage 1 schema before code is written.
+Every output column in Section 6.1 is present in the implementation's ordered CSV contract. `manifest.json` repeats each dataset's exact header list and checksum; the Stage 3 loader validates these fields before loading. The transformer writes CSVs and metadata only; it does not create SQL tables.
 
 | Output dataset | Target column(s) | Source / calculation | Rule |
 | --- | --- | --- | --- |
@@ -270,7 +284,7 @@ Validate the input filenames, required columns, key relationships, and convertib
 
 | Check name | Target | Purpose | Measurable pass criterion | Severity |
 | --- | --- | --- | --- | --- |
-| **V-01 Input reconciliation** | Each incremental input table and its processing result | Detect unclassified/dropped incoming records | `input_rows = accepted_insert_or_update_rows + accepted_unchanged_replay_rows + rejected_rows + removed_duplicate_rows`; validate cumulative output counts separately | Critical |
+| **V-01 Input reconciliation** | Each incremental input table plus deletion-tombstone counts | Detect unclassified/dropped incoming records | For each CSV table: `input_rows = accepted_insert_or_update_rows + accepted_unchanged_replay_rows + rejected_rows`; unmatched/unclassified input rows = 0. Deletion tombstones are counted separately and applied by source key. | Critical |
 | **V-02 PK uniqueness** | Each `dim_`/`fact_` and composite `agg_` key | Prevent double counting | Duplicate output PK count = 0 | Critical |
 | **V-03 Required null check** | Required columns in Section 6 | Prevent incomplete records | Missing required output values = 0 | Critical |
 | **V-04 Referential integrity** | All declared fact FKs | Prevent orphans | Unmatched output FKs = 0 | Critical |
@@ -284,37 +298,64 @@ Validate the input filenames, required columns, key relationships, and convertib
 
 **Reconciliation details:** For latest-state merging, account for incoming unique inserts, updates that replace existing keyed records, unchanged replays, duplicates, and quarantined input rows separately; do not label a valid update as a second sale. Do not use `input_rows = output_aggregate_rows + rejected_rows` for grouped outputs. Instead reconcile eligible contributing source/fact rows and quantity/amount totals, because many items intentionally produce one aggregate row. For joins, validate the parent key uniqueness and join row cardinality. Filtered-out records are counted by status and reason; cleaning modifications are counted separately as `records_modified`, not rejected.
 
-**Evidence to save:** per-table input/output/duplicate/rejected counts; join unmatched counts; primary-key and null scan results; amount/quantity reconciliation results; per-rule modification counts; a validation report with `PASS`, `WARNING`, or `FAIL`. Real results remain **not yet tested** until implementation runs.
+**Verification evidence:** synthetic profile/package tests cover value-free counts, percentages, all five tables, rule IDs, and no-source-value serialization. A synthetic approved package exercises the output manifest and checks V-01 through V-11; the current repository suite passed 99 tests on 2026-12-10. No client-derived package was transformed, so actual batch counts, client profiling, and business acceptance remain unverified.
 
 ## 8. Transformation Metadata and Log Specification
 
-Each batch creates a transformation-level manifest and run log. Example values below are **format illustrations** and not execution results. The `parent_run_id` format follows the example of `pipeline_run_id` in Stage 1.
+Each attempt creates one transformation-level manifest and a restricted per-run log directory. The excerpt below is synthetic and reflects the current implementation's field names and value formats; it is not a client-data run.
 
-| Field | Purpose | Example / format |
+| Field | Purpose | Actual field / format |
 | --- | --- | --- |
-| `run_id` | Unique transformation attempt | `TRF-20261009-001` |
-| `parent_run_id` | Linked approved extraction run | `RUN-20261009-001` (illustrative Stage 1 format) |
-| `batch_id` | Stable logical batch identifier | `BATCH-20261009` |
-| `extraction_window` | Date/timestamp range copied from approved Stage 1 metadata | Stage 1 extraction-window specification |
-| `table_name` | Input/output currently processed | `order_items` |
-| `started_at`, `ended_at` | Transformation timestamps | ISO 8601 with offset |
-| `status` | Execution state | `STARTED`, `SUCCESS`, `WARNING`, `FAILED`, `HELD` |
-| `records_read` | Number of raw rows read from Stage 1 file | Integer |
-| `records_output` | Number of unique accepted row-level outputs | Integer |
-| `records_rejected` | Quarantined invalid rows | Integer |
-| `records_duplicates_removed` | Duplicate extra copies removed with evidence | Integer |
-| `records_modified` | Unique input rows changed by cleaning in this run, not all rows in cumulative reference state | Integer by table |
-| `rules_applied` | Counts of modifications/rejections by rule | `{ "C-01": 4, "C-08": 1 }` (illustrative) |
-| `records_excluded` | Valid rows excluded from particular metrics | Count by rule/status |
-| `validation_results` | Check IDs, counts, outcome | `V-01: PASS` (illustrative) |
-| `error_code`, `error_message` | Reason for run failure | Null on successful run |
-| `duration_seconds` | Runtime | Nonnegative number |
-| `transformation_version` | Exact script/config version | Git commit or tagged version |
-| `output_manifest` | Output paths, row counts, schema version, checksums | JSON metadata |
+| `run_id` / `attempt_id` | Unique transformation attempt | `TRF-<uuid>`; `attempt_id` equals `run_id` |
+| `parent_run_id` | Stage 1 extraction run | `pipeline_run_id` from the validated Stage 1 package |
+| `batch_id` | Logical Stage 1 batch | The parent `pipeline_run_id` |
+| `extraction_window` | Input window | Copied exactly from Stage 1 metadata |
+| `started_at`, `ended_at`, `duration_seconds` | Runtime timing | UTC ISO-8601 timestamps and elapsed seconds |
+| `status` | Stage 3 loader status | `SUCCESS` only for an approved package; otherwise the `MANUAL REVIEW` or `REJECTED` state |
+| `stage2_acceptance_status` | Stage 2 decision | `APPROVED`, `MANUAL REVIEW`, or `REJECTED`; failures before package completion are `FAILED` in the run-log manifest |
+| `records_read` | Raw input rows read | Per input table |
+| `records_accepted_insert_or_update` | Accepted changed input rows | Per table; unique accepted inserts/updates in this batch |
+| `records_accepted_unchanged_replay` | Accepted identical replay rows | Per table |
+| `records_rejected` | Quarantined invalid input rows | Per table; also linked to rule and reason |
+| `records_duplicates_removed` | Removed duplicate input copies | Per table; currently zero for approved Stage 1 inputs because duplicate keys are rejected at the Stage 1 gate |
+| `records_modified` | Unique input rows changed by cleaning | Per table, scoped to this batch |
+| `records_excluded` | Valid rows omitted from a particular metric | Counts by exclusion reason/status |
+| `rules_applied` | Cleaning-rule activity | Count map by rule ID, scoped to changed batch inputs |
+| `validation_results` | Output and batch checks | Check ID, result, severity, affected count, and applicable details |
+| `error_code`, `error_message` | Failure context | Stable validation code/reasons or sanitized exception summary |
+| `transformation_version`, `configuration_sha256` | Reproduction context | Rule version and hash of the approved configuration file |
+| `datasets`, `output_manifest` | Output information | Filenames, ordered columns, row counts, and SHA-256 digests |
+| `log_directory`, `event_log` | Operational-log references | Per-run directory and `events.jsonl` path |
+
+**Synthetic manifest excerpt (field names follow the implementation; checksum/timestamps are placeholders):**
+
+```json
+{
+  "run_id": "TRF-<synthetic-uuid>",
+  "parent_run_id": "RUN-SYNTHETIC-1",
+  "batch_id": "RUN-SYNTHETIC-1",
+  "extraction_window": "full_snapshot",
+  "status": "SUCCESS",
+  "stage2_acceptance_status": "APPROVED",
+  "records_read": {"products_materials": 1, "inventory": 0, "orders": 1, "order_items": 1, "stock_movements": 0},
+  "records_accepted_insert_or_update": {"products_materials": 1, "inventory": 0, "orders": 1, "order_items": 1, "stock_movements": 0},
+  "records_rejected": {"products_materials": 0, "inventory": 0, "orders": 0, "order_items": 0, "stock_movements": 0},
+  "records_modified": {"products_materials": 1, "inventory": 0, "orders": 1, "order_items": 0, "stock_movements": 0},
+  "rules_applied": {"C-01": 2},
+  "validation_results": [{"check_id": "V-01:products_materials", "result": "PASS", "severity": "CRITICAL", "affected_count": 0}],
+  "output_manifest": {"dim_product.csv": {"rows": 1, "sha256": "<synthetic checksum>"}}
+}
+```
+
+A corresponding synthetic event log has one JSON object per line, for example `run_started`, `validation_completed`, and `output_published`; failed package preflight uses `run_failed` and records the sanitized failure reason in the run-log manifest/report. These examples describe the tested synthetic fixture only; they are not an actual client transformation run.
+
+The run-log directory also contains `validation_report.json` and `output_info.json`. `events.jsonl` is append-only and records `run_started`, `validation_completed`, `output_published`, and `run_failed` events as applicable. Failed attempts retain a manifest, validation failure reason, and `output_info.json` with `available: false` when those files can be written; no output-ready marker is published and approved state is not advanced. Sample fixture IDs, values, and any example counts in this section are synthetic format illustrations, not client-data evidence.
 
 **Implemented output:** each transformation attempt writes a restricted output directory containing `manifest.json`, `profile_report.json`, `validation_report.json`, `quarantine.csv`, `exclusion_audit.json`, nine dataset CSVs, and their checksums. The manifest records run/batch lineage, per-batch input/accept/reject/modified counts, rule statistics scoped to the incoming batch, configuration hash, validation results, duration, and a pointer to the run log. Critical validation failures include a stable error code and the failed check IDs; pre-publication exceptions are stored in the failure manifest. The required owner-only `--log-dir` contains one owner-only `<run_id>/` directory per attempt with a machine-readable `manifest.json`, append-only `events.jsonl`, `validation_report.json`, and `output_info.json`. Started, validation-completed, output-published, and failed-attempt events are recorded, including when no output package is published. The transformer is manually invoked and does not copy Stage 1 logs. Automated retention cleanup is not implemented, and deployment must choose the approved log root/retention procedure.
 
 ## 9. Log Retention, Rejected Data, and Access
+
+The run-log directory and files are owner-only (0700/0600). Retention duration, a permanent deployment path, and archive/deletion roles remain **proposals, not implemented policy**. Automated transformation-log retention and cleanup are not implemented; no 30-day Stage 2 retention is currently guaranteed.
 
 | Item | Proposed policy |
 | --- | --- |
@@ -381,14 +422,13 @@ Update this summary only with actual run evidence. Synthetic test results do not
 
 ## Expected Output and Implementation Checklist
 
-The expected Stage 2 deliverable is **documented, traceable, validated, and approved transformed data ready for the Load Stage**. The documentation and proposed output contracts above provide the implementation specification. To claim completion of the implemented transformation, the team must additionally produce real profiling counts, actual batch and rule logs, validated transformed files, and acceptance/handover evidence.
+The transformation implementation and its synthetic tests are in place. Current evidence is limited to synthetic fixtures; actual client profiling, approved business configuration, an authorized client-data run, and production/business acceptance remain open requirements.
 
-- [ ] Confirm actual Stage 1 handover filenames, paths, run-ID format, and window metadata.
-- [ ] Confirm real source data types, permissible order statuses, stock-movement codes, and timestamp timezone.
-- [ ] Build profiling and fill in Section 2 measured counts/percentages.
-- [ ] Implement and test cleaning, standardization, joins, derived columns, and aggregates.
-- [ ] Agree on sales eligibility and fast/slow classification threshold.
-- [ ] Verify whether purchases can be distinguished from other stock-in movements; revise extraction scope if necessary.
-- [ ] Run V-01–V-11 against actual batches and store evidence.
-- [ ] Approve the rejection threshold and run the acceptance decision process.
-- [ ] Package approved outputs for Load, without loading in Stage 2.
+- [x] Verify and document the Stage 1 input filenames, handover marker/acceptance files, run-ID lineage, and extraction-window contract.
+- [ ] Confirm the business-approved order-status/movement mappings and source/reporting timezone for client data.
+- [x] Implement the profiler and document synthetic fixture counts/percentages; run it on a client batch only after authorization and approved configuration.
+- [x] Implement and synthetically test cleaning, standardization, joins, derived columns, and aggregates.
+- [ ] Approve sales eligibility, fast/slow classification threshold, and rejection threshold.
+- [ ] Verify whether source movements distinguish purchases from other stock-in movements.
+- [x] Exercise V-01–V-11 on synthetic packages; validate and retain evidence for an authorized actual batch separately.
+- [x] Generate a synthetic output package for Stage 3 contract verification; an approved client-data handover remains unverified.

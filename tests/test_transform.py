@@ -290,7 +290,16 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual(manifest["rules_applied"], {"C-01": 2})
             self.assertEqual(manifest["records_modified"], {"products_materials": 1, "orders": 1})
             check_ids = {item["check_id"] for item in manifest["validation_results"]}
-            self.assertTrue({"V-04", "V-05", "V-08", "V-09", "V-11"} <= check_ids)
+            expected_validation_ids = (
+                {f"V-01:{table}" for table in CONTRACTS}
+                | {f"V-02:{name}" for name in OUTPUT_HEADERS}
+                | {f"V-03:{name}" for name in OUTPUT_HEADERS}
+                | {f"V-{number:02d}" for number in range(4, 12)}
+            )
+            self.assertTrue(expected_validation_ids <= check_ids)
+            validation_report = json.loads((output / "validation_report.json").read_text())
+            self.assertEqual(validation_report["status"], "PASS")
+            self.assertTrue(all(item["result"] == "PASS" for item in validation_report["checks"]))
             self.assertEqual(manifest["batch_id"], run_id)
             self.assertEqual(manifest["attempt_id"], result["run_id"])
             self.assertTrue(manifest["idempotency_key"])
@@ -416,7 +425,39 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual(rows[0]["rule_id"], "C-07")
             self.assertTrue(rows[0]["rejected_at"])
             validation = json.loads((output / "validation_report.json").read_text())
+            self.assertEqual(validation["status"], "WARNING")
             self.assertEqual(next(c for c in validation["checks"] if c["check_id"] == "V-09")["result"], "PASS")
+            self.assertEqual(next(c for c in validation["checks"] if c["check_id"] == "V-10")["result"], "FAIL")
+
+    def test_critical_validation_failure_publishes_fail_report_without_ready_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            handover = self._make_handover(
+                root, "critical-validation-failure", "RUN-CRITICAL-VALIDATION", "full_snapshot",
+                {"products_materials": [["1", "Glass", "", "10.00", "2", "active", "2026-01-01 09:00:00"]]},
+            )
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(self_config()))
+            os.chmod(config_path, 0o600)
+            validate = _validate_outputs
+
+            def with_critical_failure(outputs, stats):
+                checks = validate(outputs, stats)
+                checks.append({"check_id": "V-TEST-CRITICAL", "result": "FAIL", "severity": "CRITICAL",
+                               "affected_count": 1})
+                return checks
+
+            output, state_dir = root / "output", root / "state"
+            with patch("smartstock_pipeline.transform._validate_outputs", side_effect=with_critical_failure):
+                result = run_transformation(handover, output, config_path, state_dir)
+
+            self.assertEqual(result["status"], "REJECTED")
+            validation_report = json.loads((output / "validation_report.json").read_text())
+            self.assertEqual(validation_report["status"], "FAIL")
+            self.assertTrue(any(item["check_id"] == "V-TEST-CRITICAL" and item["result"] == "FAIL"
+                                for item in validation_report["checks"]))
+            self.assertFalse((output / "handover_ready.json").exists())
+            self.assertFalse((state_dir / "reference_state.json").exists())
 
 
 def self_config():

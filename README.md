@@ -149,7 +149,7 @@ python -m smartstock_pipeline.transform \
   --state-dir /secure/path/stage2-reference-state
 ```
 
-The output includes nine loader-contract CSVs, a value-free profile, validation report, quarantine/exclusion audit, manifest/checksums, and acceptance metadata. A ready marker and reference-state advancement are written only for an approved result. The module has synthetic unit/package tests; this documentation does not claim a client-data run or business approval.
+Before transformation, Stage 2 writes a restricted `profile_report.json` for each table with per-column null/format metrics and rule-linked affected counts and percentages, without source cell values. Outputs also include nine loader-contract CSVs, a validation report, quarantine/exclusion audit, manifest/checksums, and acceptance metadata. A ready marker and reference-state advancement are written only for an approved result. The module has synthetic unit/package tests; this documentation does not claim a client-data run or business approval.
 
 ## Unit tests
 

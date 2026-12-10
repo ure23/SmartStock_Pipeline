@@ -87,7 +87,7 @@ Because an incremental `order_items` file may not contain its parent `orders` ro
 
 ## 2. Data Profiling and Issue Identification
 
-Before executing any cleaning rule, Stage 2 profiles the validated CSV batches and records per-column null counts, distinct counts, unexpected data types/formats, duplicate identifier counts, out-of-range counts, and unmatched foreign keys. **No actual CSV rows or executed profiling report were supplied for this document; actual counts and percentages must be measured during the first implemented run.** The values in the *Example to investigate* column are hypothetical test samples, not observations from SmartStock.
+Before executing any cleaning rule, Stage 2 profiles the validated CSV batch and cumulative state and writes a restricted `profile_report.json`. The report contains per-table row and duplicate-primary-key counts, per-column null/distinct/format counts and percentages, and rule-linked findings with affected and total record counts and percentages. It profiles missing values, invalid formats, negative/invalid quantities and prices, and unmatched foreign keys without copying source cell values; illustrative examples are explicitly marked synthetic. Duplicate primary keys in an input batch are rejected fail-closed before transformation, and approved Stage 1 handovers have already passed duplicate-key validation. Synthetic fixtures are covered by tests; no client-derived dataset has been profiled, so client-specific counts remain unknown.
 
 | Table/column | Issue type | Example to investigate (illustrative) | Affected records | Planned treatment |
 | --- | --- | --- | --- | --- |

@@ -752,6 +752,10 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
         if set(state) != set(CONTRACTS) or any(not isinstance(state[t], dict) for t in CONTRACTS):
             raise TransformationError("Cumulative reference state has an invalid table contract")
     candidate, input_counts, batch_changes, deletion_counts = _apply_package(source, window, state)
+    batch_state = {table: {record_id: candidate[table][record_id] for record_id in batch_changes[table]}
+                   for table in CONTRACTS}
+    profile = _profile(batch_state, config, reference_state=candidate)
+    profile["cumulative_state"] = _profile(candidate, config, reference_state=candidate)
     outputs, stats, quarantine = _transform(candidate, config)
     stats["batch_input_rows"] = input_counts
     stats["batch_rejected_rows"] = sum(
@@ -761,10 +765,6 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
     )
     stats["rejection_threshold"] = config["rejection_threshold"]
     stats["quarantine_audit"] = quarantine
-    batch_state = {table: {record_id: candidate[table][record_id] for record_id in batch_changes[table]}
-                   for table in CONTRACTS}
-    profile = _profile(batch_state, config, reference_state=candidate)
-    profile["cumulative_state"] = _profile(candidate, config, reference_state=candidate)
     checks = _validate_outputs(outputs, stats)
     accepted_ids = {
         "products_materials": {str(row["product_id"]) for row in outputs["dim_product"]},

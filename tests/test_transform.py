@@ -5,6 +5,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from smartstock_pipeline.transform import (
     OUTPUT_HEADERS,
@@ -106,6 +107,35 @@ class TransformUnitTests(unittest.TestCase):
         serialized = json.dumps(profile)
         self.assertNotIn("Clear Glass", serialized)
 
+    def test_profile_reports_missing_formats_domain_issues_and_percentages_for_every_table(self):
+        self.state["products_materials"]["1"].update({"product_name": "", "category": "", "unit_price": "-1"})
+        self.state["inventory"]["5"].update({"product_id": "999", "quantity_on_hand": "-2"})
+        self.state["orders"]["10"].update({"order_date": "32/01/2026", "status": "mystery", "total_amount": "-1"})
+        self.state["order_items"]["100"].update({"order_id": "999", "product_id": "999", "quantity": "1.5", "unit_price": "-1"})
+        self.state["stock_movements"]["7"].update({"product_id": "999", "movement_type": "???", "quantity": "0"})
+
+        profile = _profile(self.state, self.config)
+        findings = {item["issue_id"]: item for item in profile["findings"]}
+        self.assertEqual(set(profile["tables"]), set(CONTRACTS))
+        self.assertEqual(profile["tables"]["products_materials"]["columns"]["product_name"]["null_count"], 1)
+        self.assertEqual(profile["tables"]["products_materials"]["columns"]["product_name"]["null_percent"], 100.0)
+        self.assertEqual(profile["tables"]["orders"]["columns"]["order_date"]["invalid_format_count"], 1)
+        self.assertEqual(profile["tables"]["orders"]["columns"]["order_date"]["invalid_format_percent"], 50.0)
+        expected = {
+            "P-02": (1, 100.0), "P-03": (1, 100.0), "P-05": (1, 100.0),
+            "P-06a": (1, 100.0), "P-06b": (1, 100.0), "P-07": (1, 50.0),
+            "P-08": (1, 50.0), "P-09": (1, 50.0), "P-10": (1, 50.0),
+            "P-11": (1, 50.0), "P-12a": (1, 50.0), "P-12b": (1, 50.0),
+            "P-13": (1, 100.0), "P-14": (1, 100.0),
+        }
+        for issue_id, (count, percent) in expected.items():
+            self.assertEqual((findings[issue_id]["affected_count"], findings[issue_id]["affected_percent"]),
+                             (count, percent), issue_id)
+        self.assertTrue(all(item["sample_is_synthetic"] for item in findings.values()))
+        serialized = json.dumps(profile)
+        for value in ("mystery", "32/01/2026", "999"):
+            self.assertNotIn(value, serialized)
+
     def test_incremental_merge_classifies_inserts_updates_replays_and_deletions(self):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp)
@@ -180,6 +210,32 @@ class TransformPackageTests(unittest.TestCase):
             os.chmod(path, 0o600)
         return handover
 
+    def test_profile_runs_before_transformation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            handover = self._make_handover(
+                root, "input", "RUN-PROFILE-ORDER", "full_snapshot",
+                {"products_materials": [["1", "Glass", "", "10.00", "2", "active", "2026-01-01 09:00:00"]]},
+            )
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(self_config()))
+            os.chmod(config_path, 0o600)
+            events = []
+
+            def profile(*args, **kwargs):
+                events.append("profile")
+                return _profile(*args, **kwargs)
+
+            def transform(*args, **kwargs):
+                events.append("transform")
+                return _transform(*args, **kwargs)
+
+            with patch("smartstock_pipeline.transform._profile", side_effect=profile), \
+                    patch("smartstock_pipeline.transform._transform", side_effect=transform):
+                run_transformation(handover, root / "output", config_path, root / "state")
+
+            self.assertEqual(events, ["profile", "profile", "transform"])
+
     def test_full_snapshot_package_publishes_approved_outputs_and_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -220,6 +276,13 @@ class TransformPackageTests(unittest.TestCase):
             self.assertTrue((state_dir / "reference_state.json").is_file())
             self.assertEqual(stat_mode(output), 0o700)
             self.assertEqual(stat_mode(output / "fact_order_item.csv"), 0o600)
+            profile_path = output / "profile_report.json"
+            self.assertEqual(stat_mode(profile_path), 0o600)
+            profile = json.loads(profile_path.read_text())
+            self.assertEqual(set(profile["tables"]), set(CONTRACTS))
+            self.assertEqual(profile["tables"]["products_materials"]["row_count"], 1)
+            for finding in profile["findings"]:
+                self.assertTrue({"affected_count", "total_records", "affected_percent", "rules"} <= set(finding))
             manifest = json.loads((output / "manifest.json").read_text())
             check_ids = {item["check_id"] for item in manifest["validation_results"]}
             self.assertTrue({"V-04", "V-05", "V-08", "V-09", "V-11"} <= check_ids)
@@ -327,6 +390,11 @@ class TransformPackageTests(unittest.TestCase):
             result = run_transformation(handover, output, config_path, root / "state")
             self.assertEqual(result["status"], "MANUAL REVIEW")
             self.assertFalse((output / "handover_ready.json").exists())
+            profile = json.loads((output / "profile_report.json").read_text())
+            unknown_status = next(item for item in profile["findings"] if item["issue_id"] == "P-08")
+            self.assertEqual((unknown_status["affected_count"], unknown_status["total_records"], unknown_status["affected_percent"]),
+                             (1, 1, 100.0))
+            self.assertNotIn("mystery", json.dumps(profile))
             with (output / "quarantine.csv").open(newline="") as source:
                 rows = list(csv.DictReader(source))
             self.assertEqual(len(rows), 1)

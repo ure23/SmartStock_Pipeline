@@ -237,7 +237,8 @@ def _result() -> dict[str, list[dict[str, Any]]]:
     return {name: [] for name in OUTPUT_HEADERS}
 
 
-def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, Any]) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], list[dict[str, Any]]]:
+def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, Any], *,
+               tracked_records: Mapping[str, set[str]] | None = None) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], list[dict[str, Any]]]:
     outputs = _result()
     stats: dict[str, Any] = {
         "records_read": {table: len(rows) for table, rows in state.items()},
@@ -248,14 +249,19 @@ def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, An
         "eligible_sales_statuses": set(config["eligible_sales_statuses"]),
     }
     quarantine: list[dict[str, Any]] = []
+    modified_record_ids: dict[str, set[str]] = {table: set() for table in state}
     product_rows: dict[str, dict[str, Any]] = {}
     order_rows: dict[str, dict[str, Any]] = {}
     report_zone, source_zone = ZoneInfo(config["reporting_timezone"]), ZoneInfo(config["source_timezone"])
 
+    def should_track(table: str, row_id: str) -> bool:
+        return tracked_records is None or row_id in tracked_records.get(table, set())
+
     def reject(table: str, row_id: str, rule: str, reason: str) -> None:
         quarantine.append({"table_name": table, "source_record_id": row_id, "rule_id": rule, "rejection_reason": reason})
         stats["records_rejected"][table] += 1
-        stats["rules_applied"][rule] += 1
+        if should_track(table, row_id):
+            stats["rules_applied"][rule] += 1
 
     def exclude(table: str, row_id: str, metric: str, rule: str, reason: str) -> None:
         stats["records_excluded"][metric] += 1
@@ -266,12 +272,14 @@ def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, An
         raw = row.get(field, "") or ""
         cleaned = raw.strip()
         if cleaned != raw:
-            stats["records_modified"][table] += 1
-            stats["rules_applied"]["C-01"] += 1
+            if should_track(table, row_id):
+                modified_record_ids[table].add(row_id)
+                stats["rules_applied"]["C-01"] += 1
         if any(ord(c) < 32 and c not in "\t\n\r" for c in cleaned):
             cleaned = "".join(c for c in cleaned if ord(c) >= 32 or c in "\t\n\r")
-            stats["records_modified"][table] += 1
-            stats["rules_applied"]["C-11"] += 1
+            if should_track(table, row_id):
+                modified_record_ids[table].add(row_id)
+                stats["rules_applied"]["C-11"] += 1
         return cleaned
 
     for row_id, row in state["products_materials"].items():
@@ -440,6 +448,7 @@ def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, An
         {"movement_year": year, "product_id": int(product_id), "quantity_in": quantity}
         for (year, product_id), quantity in sorted(annual_in.items())]
 
+    stats["records_modified"] = {table: len(record_ids) for table, record_ids in modified_record_ids.items()}
     for table in CONTRACTS:
         # Input records removed by a duplicate exact-replay are counted separately;
         # conflicting duplicate resolution is intentionally never based on file order.
@@ -727,9 +736,44 @@ def _write_outputs(directory: Path, outputs: Mapping[str, list[dict[str, Any]]])
     return manifest
 
 
-def run_transformation(input_dir: str | Path, output_dir: str | Path, config_path: str | Path,
-                       state_dir: str | Path) -> dict[str, Any]:
-    started = datetime.now(timezone.utc)
+def _write_log_json(path: Path, payload: Mapping[str, Any]) -> None:
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temporary.open("x", encoding="utf-8") as target:
+            json.dump(payload, target, sort_keys=True, indent=2)
+            target.write("\n")
+            target.flush()
+            os.fsync(target.fileno())
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
+def _append_run_event(path: Path, event: Mapping[str, Any]) -> None:
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "a", encoding="utf-8") as target:
+            target.write(json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n")
+            target.flush()
+            os.fsync(target.fileno())
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.close(descriptor)
+        except OSError:
+            pass
+        raise
+
+
+def _execute_transformation(input_dir: str | Path, output_dir: str | Path, config_path: str | Path,
+                            state_dir: str | Path, *, run_id: str, started: datetime,
+                            log_directory: Path, run_context: dict[str, Any]) -> dict[str, Any]:
     source = Path(input_dir).expanduser().absolute()
     destination = Path(output_dir).expanduser().absolute()
     state_root = _secure_dir(Path(state_dir).expanduser().absolute(), allow_create=True)
@@ -737,6 +781,8 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
         raise TransformationError("Output directory already exists; refusing overwrite")
     config = _load_config(config_path)
     manifest, window = _verify_handover(source)
+    run_context.update({"parent_run_id": manifest["pipeline_run_id"], "batch_id": manifest["pipeline_run_id"],
+                        "extraction_window": window})
     state_path = state_root / "reference_state.json"
     state = {table: {} for table in CONTRACTS}
     if window not in {"full_snapshot", "initial_baseline"}:
@@ -752,11 +798,16 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
         if set(state) != set(CONTRACTS) or any(not isinstance(state[t], dict) for t in CONTRACTS):
             raise TransformationError("Cumulative reference state has an invalid table contract")
     candidate, input_counts, batch_changes, deletion_counts = _apply_package(source, window, state)
+    run_context["records_read"] = input_counts
+    run_context["deletion_row_counts"] = deletion_counts
     batch_state = {table: {record_id: candidate[table][record_id] for record_id in batch_changes[table]}
                    for table in CONTRACTS}
     profile = _profile(batch_state, config, reference_state=candidate)
     profile["cumulative_state"] = _profile(candidate, config, reference_state=candidate)
-    outputs, stats, quarantine = _transform(candidate, config)
+    outputs, stats, quarantine = _transform(
+        candidate, config,
+        tracked_records={table: set(changes) for table, changes in batch_changes.items()},
+    )
     stats["batch_input_rows"] = input_counts
     stats["batch_rejected_rows"] = sum(
         sum(1 for rejected_row in quarantine
@@ -803,7 +854,12 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
     stats["records_duplicates_removed"] = {table: 0 for table in CONTRACTS}
     stats["input_row_counts"] = input_counts
     stats["deletion_row_counts"] = deletion_counts
-    critical_fail = any(check["result"] == "FAIL" and check["severity"] == "CRITICAL" for check in checks)
+    critical_failures = [check["check_id"] for check in checks
+                         if check["result"] == "FAIL" and check["severity"] == "CRITICAL"]
+    critical_fail = bool(critical_failures)
+    error_code = "CRITICAL_VALIDATION_FAILURE" if critical_fail else None
+    error_message = ("Critical validation checks failed: " + ", ".join(critical_failures)
+                     if critical_fail else None)
     rejected = stats["batch_rejected_rows"]
     read = sum(input_counts.values())
     reject_rate = rejected / read if read else 0.0
@@ -817,7 +873,14 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
         status = "MANUAL REVIEW"
     else:
         status = "APPROVED"
-    run_id = "TRF-" + str(uuid.uuid4())
+    run_context.update({"status": status, "records_accepted_insert_or_update": batch_accepted_counts,
+                        "records_accepted_unchanged_replay": batch_replay_counts,
+                        "records_rejected": batch_rejected_counts,
+                        "records_duplicates_removed": stats["records_duplicates_removed"],
+                        "records_modified": stats["records_modified"],
+                        "records_excluded": stats["records_excluded"],
+                        "rules_applied": stats["rules_applied"], "validation_results": checks,
+                        "error_code": error_code, "error_message": error_message})
     batch_id = manifest["pipeline_run_id"]
     config_hash = hashlib.sha256(Path(config_path).read_bytes()).hexdigest()
     idempotency_key = hashlib.sha256(
@@ -854,7 +917,10 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
         output_files["exclusion_audit.json"] = {"rows": len(exclusion_audit),
             "sha256": hashlib.sha256(exclusion_path.read_bytes()).hexdigest(), "columns": []}
         validation = {"status": "FAIL" if critical_fail else "WARNING" if warnings or review else "PASS",
-                      "checks": checks, "warnings": warnings, "rejection_rate": reject_rate,
+                      "checks": checks, "warnings": warnings,
+                      "failure_reasons": ([{"code": error_code, "message": error_message}]
+                                          if error_code else []),
+                      "rejection_rate": reject_rate,
                       "rejection_threshold": config["rejection_threshold"]}
         validation_path = stage / "validation_report.json"
         validation_path.write_text(json.dumps(validation, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -885,11 +951,12 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
             "records_rejected": batch_rejected_counts,
             "records_duplicates_removed": stats["records_duplicates_removed"], "records_modified": stats["records_modified"],
             "records_excluded": stats["records_excluded"], "rules_applied": stats["rules_applied"],
-            "validation_results": checks, "error_code": None, "error_message": None,
+            "validation_results": checks, "error_code": error_code, "error_message": error_message,
             "transformation_version": RULE_VERSION, "configuration_sha256": config_hash,
             "input_row_counts": input_counts, "deletion_row_counts": deletion_counts,
             "batch_rejected_rows": stats["batch_rejected_rows"],
             "rejection_threshold": config["rejection_threshold"],
+            "log_directory": str(log_directory), "event_log": str(log_directory / "events.jsonl"),
             "output_manifest": output_files, "created_at": ended.isoformat()}
         manifest_path = stage / "manifest.json"
         manifest_path.write_text(json.dumps(run_record, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -903,9 +970,28 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
                       "rejection_rate": reject_rate, "rejection_threshold": config["rejection_threshold"],
                       "warnings": warnings}
         p = stage / "acceptance.json"; p.write_text(json.dumps(acceptance, sort_keys=True, indent=2) + "\n", encoding="utf-8"); os.chmod(p, 0o600)
+        log_manifest = {**run_record, "output_directory": str(destination),
+                        "validation_report_file": str(log_directory / "validation_report.json"),
+                        "output_info_file": str(log_directory / "output_info.json")}
+        _write_log_json(log_directory / "manifest.json", log_manifest)
+        _write_log_json(log_directory / "validation_report.json", validation)
+        _write_log_json(log_directory / "output_info.json",
+                        {"available": True, "output_directory": str(destination),
+                         "stage2_acceptance_status": status, "datasets": loader_datasets,
+                         "output_manifest": output_files})
+        _append_run_event(log_directory / "events.jsonl",
+                          {"event": "validation_completed", "run_id": run_id,
+                           "timestamp": ended.isoformat(), "status": status,
+                           "validation_status": validation["status"],
+                           "check_count": len(checks), "records_read": input_counts,
+                           "records_rejected": batch_rejected_counts})
         if destination.exists() or destination.is_symlink():
             raise TransformationError("Output destination appeared during transformation")
         os.rename(stage, destination)
+        _append_run_event(log_directory / "events.jsonl",
+                          {"event": "output_published", "run_id": run_id,
+                           "timestamp": datetime.now(timezone.utc).isoformat(),
+                           "status": status, "output_directory": str(destination)})
         if status == "APPROVED":
             tmp = state_root / f".reference_state.{uuid.uuid4().hex}.tmp"
             with tmp.open("x", encoding="utf-8") as target:
@@ -924,19 +1010,62 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
         raise
 
 
+def run_transformation(input_dir: str | Path, output_dir: str | Path, config_path: str | Path,
+                       state_dir: str | Path, *, log_dir: str | Path) -> dict[str, Any]:
+    started = datetime.now(timezone.utc)
+    run_id = "TRF-" + str(uuid.uuid4())
+    log_root = _secure_dir(Path(log_dir).expanduser().absolute(), allow_create=True)
+    run_directory = log_root / run_id
+    run_directory.mkdir(mode=0o700, exist_ok=False)
+    os.chmod(run_directory, 0o700)
+    events_path = run_directory / "events.jsonl"
+    context: dict[str, Any] = {"run_id": run_id, "started_at": started.isoformat()}
+    _append_run_event(events_path, {"event": "run_started", "run_id": run_id,
+                                    "timestamp": started.isoformat(), "status": "STARTED"})
+    try:
+        return _execute_transformation(input_dir, output_dir, config_path, state_dir,
+                                       run_id=run_id, started=started, log_directory=run_directory,
+                                       run_context=context)
+    except Exception as exc:
+        ended = datetime.now(timezone.utc)
+        failure_reason = (str(exc)[:500] if isinstance(exc, TransformationError)
+                          else "Unexpected transformation failure; details suppressed")
+        failure = {**context, "run_id": run_id, "status": "FAILED",
+                   "ended_at": ended.isoformat(),
+                   "duration_seconds": round((ended - started).total_seconds(), 6),
+                   "error_code": type(exc).__name__, "error_message": failure_reason,
+                   "log_directory": str(run_directory), "event_log": str(events_path)}
+        try:
+            _append_run_event(events_path, {"event": "run_failed", "run_id": run_id,
+                                            "timestamp": ended.isoformat(),
+                                            "status": "FAILED", "error_code": type(exc).__name__,
+                                            "failure_reason": failure_reason})
+            _write_log_json(run_directory / "manifest.json", failure)
+            _write_log_json(run_directory / "validation_report.json",
+                            {"status": "FAIL", "checks": context.get("validation_results", []),
+                             "error_code": type(exc).__name__, "failure_reason": failure_reason})
+            _write_log_json(run_directory / "output_info.json",
+                            {"available": False, "output_directory": str(Path(output_dir).expanduser().absolute())})
+        except OSError:
+            pass
+        raise
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Transform an approved SmartStock Stage 1 handover package")
     parser.add_argument("--input-dir", required=True)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--config", required=True, help="Owner-only JSON with approved business mappings and thresholds")
     parser.add_argument("--state-dir", required=True, help="Owner-only directory for cumulative Stage 2 reference state")
+    parser.add_argument("--log-dir", required=True, help="Owner-only directory for per-run transformation logs")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        result = run_transformation(args.input_dir, args.output_dir, args.config, args.state_dir)
+        result = run_transformation(args.input_dir, args.output_dir, args.config, args.state_dir,
+                                    log_dir=args.log_dir)
     except Exception as exc:
         print(f"Transformation failed: {type(exc).__name__}; details suppressed", file=sys.stderr)
         return 1

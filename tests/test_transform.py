@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -71,6 +72,8 @@ class TransformUnitTests(unittest.TestCase):
         self.assertEqual(outputs["agg_monthly_product_demand"][0]["movement_class"], "SLOW_MOVING")
         self.assertEqual(outputs["fact_inventory_snapshot"][0]["stock_level"], "LOW_STOCK")
         self.assertEqual(outputs["agg_annual_stock_in"][0]["quantity_in"], 3)
+        self.assertEqual(stats["records_modified"]["products_materials"], 1)
+        self.assertEqual(stats["rules_applied"]["C-01"], 2)
         self.assertEqual(stats["records_excluded"]["orders_status:CANCELLED"], 1)
         self.assertEqual(len(stats["exclusion_audit"]), 2)
         self.assertEqual(set(outputs), set(OUTPUT_HEADERS))
@@ -210,6 +213,10 @@ class TransformPackageTests(unittest.TestCase):
             os.chmod(path, 0o600)
         return handover
 
+    def _run_transformation(self, input_dir, output_dir, config_path, state_dir):
+        log_dir = Path(output_dir).parent / "transformation-logs"
+        return run_transformation(input_dir, output_dir, config_path, state_dir, log_dir=log_dir)
+
     def test_profile_runs_before_transformation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -232,7 +239,7 @@ class TransformPackageTests(unittest.TestCase):
 
             with patch("smartstock_pipeline.transform._profile", side_effect=profile), \
                     patch("smartstock_pipeline.transform._transform", side_effect=transform):
-                run_transformation(handover, root / "output", config_path, root / "state")
+                self._run_transformation(handover, root / "output", config_path, root / "state")
 
             self.assertEqual(events, ["profile", "profile", "transform"])
 
@@ -270,7 +277,7 @@ class TransformPackageTests(unittest.TestCase):
                       "movement_type_map": {}, "rejection_threshold": 0.1}
             config_path.write_text(json.dumps(config)); os.chmod(config_path, 0o600)
             state_dir, output = root / "state", root / "output"
-            result = run_transformation(handover, output, config_path, state_dir)
+            result = self._run_transformation(handover, output, config_path, state_dir)
             self.assertEqual(result["status"], "APPROVED", (output / "validation_report.json").read_text())
             self.assertTrue((output / "handover_ready.json").is_file())
             self.assertTrue((state_dir / "reference_state.json").is_file())
@@ -288,7 +295,10 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual(profile_findings["P-01c"]["affected_count"], 1)
             manifest = json.loads((output / "manifest.json").read_text())
             self.assertEqual(manifest["rules_applied"], {"C-01": 2})
-            self.assertEqual(manifest["records_modified"], {"products_materials": 1, "orders": 1})
+            self.assertEqual(manifest["records_modified"], {
+                "products_materials": 1, "inventory": 0, "orders": 1,
+                "order_items": 0, "stock_movements": 0,
+            })
             check_ids = {item["check_id"] for item in manifest["validation_results"]}
             expected_validation_ids = (
                 {f"V-01:{table}" for table in CONTRACTS}
@@ -306,6 +316,35 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual(manifest["status"], "SUCCESS")
             self.assertEqual(manifest["snapshot_type"], "FULL_CUMULATIVE")
             self.assertEqual(set(manifest["datasets"]), set(OUTPUT_HEADERS))
+            log_directory = root / "transformation-logs" / manifest["run_id"]
+            self.assertEqual(stat_mode(root / "transformation-logs"), 0o700)
+            self.assertEqual(stat_mode(log_directory), 0o700)
+            log_manifest = json.loads((log_directory / "manifest.json").read_text())
+            self.assertEqual(log_manifest["parent_run_id"], run_id)
+            self.assertEqual(log_manifest["batch_id"], run_id)
+            self.assertEqual(log_manifest["extraction_window"], "full_snapshot")
+            self.assertTrue(log_manifest["started_at"])
+            self.assertTrue(log_manifest["ended_at"])
+            started_at = datetime.fromisoformat(log_manifest["started_at"])
+            ended_at = datetime.fromisoformat(log_manifest["ended_at"])
+            self.assertIsNotNone(started_at.tzinfo)
+            self.assertGreaterEqual(ended_at, started_at)
+            self.assertEqual(log_manifest["records_read"]["orders"], 1)
+            self.assertEqual(log_manifest["records_accepted_insert_or_update"]["orders"], 1)
+            self.assertEqual(log_manifest["records_rejected"]["orders"], 0)
+            self.assertEqual(log_manifest["records_modified"], manifest["records_modified"])
+            self.assertEqual(log_manifest["rules_applied"], manifest["rules_applied"])
+            self.assertEqual(log_manifest["validation_results"], manifest["validation_results"])
+            self.assertEqual(stat_mode(log_directory / "manifest.json"), 0o600)
+            self.assertEqual(stat_mode(log_directory / "validation_report.json"), 0o600)
+            self.assertEqual(json.loads((log_directory / "validation_report.json").read_text()),
+                             json.loads((output / "validation_report.json").read_text()))
+            output_info = json.loads((log_directory / "output_info.json").read_text())
+            self.assertTrue(output_info["available"])
+            self.assertEqual(set(output_info["datasets"]), set(OUTPUT_HEADERS))
+            events = [json.loads(line) for line in (log_directory / "events.jsonl").read_text().splitlines()]
+            self.assertEqual([event["event"] for event in events],
+                             ["run_started", "validation_completed", "output_published"])
             acceptance_out = json.loads((output / "acceptance.json").read_text())
             self.assertEqual(acceptance_out["decision"], "APPROVED")
             self.assertEqual(acceptance_out["run_id"], manifest["run_id"])
@@ -331,7 +370,7 @@ class TransformPackageTests(unittest.TestCase):
                 rows = list(csv.DictReader(source))
             self.assertEqual(rows[0]["sales_amount"], "10.00")
             retry_output = root / "retry-output"
-            retry = run_transformation(handover, retry_output, config_path, state_dir)
+            retry = self._run_transformation(handover, retry_output, config_path, state_dir)
             retry_manifest = json.loads((retry_output / "manifest.json").read_text())
             self.assertEqual(retry["status"], "APPROVED")
             self.assertNotEqual(retry_manifest["attempt_id"], manifest["attempt_id"])
@@ -352,8 +391,18 @@ class TransformPackageTests(unittest.TestCase):
                 path = source / name; path.write_text(json.dumps(payload)); os.chmod(path, 0o600)
             config = Path(tmp) / "config.json"; config.write_text(json.dumps(self_config())); os.chmod(config, 0o600)
             with self.assertRaises(TransformationError):
-                run_transformation(source, Path(tmp) / "out", config, Path(tmp) / "state")
+                self._run_transformation(source, Path(tmp) / "out", config, Path(tmp) / "state")
             self.assertFalse((Path(tmp) / "out").exists())
+            run_directories = list((Path(tmp) / "transformation-logs").iterdir())
+            self.assertEqual(len(run_directories), 1)
+            failure_manifest = json.loads((run_directories[0] / "manifest.json").read_text())
+            self.assertEqual(failure_manifest["status"], "FAILED")
+            self.assertEqual(failure_manifest["error_code"], "TransformationError")
+            self.assertIn("must match and be APPROVED", failure_manifest["error_message"])
+            failure_events = [json.loads(line) for line in (run_directories[0] / "events.jsonl").read_text().splitlines()]
+            self.assertEqual([event["event"] for event in failure_events], ["run_started", "run_failed"])
+            self.assertEqual(json.loads((run_directories[0] / "validation_report.json").read_text())["status"], "FAIL")
+            self.assertFalse(json.loads((run_directories[0] / "output_info.json").read_text())["available"])
 
     def test_incremental_approved_update_and_unchanged_replay_are_reconciled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -368,13 +417,13 @@ class TransformPackageTests(unittest.TestCase):
             }
             baseline = self._make_handover(root, "baseline", "RUN-BASE", "full_snapshot", baseline_files)
             state_dir = root / "state"
-            first = run_transformation(baseline, root / "baseline-out", config_path, state_dir)
+            first = self._run_transformation(baseline, root / "baseline-out", config_path, state_dir)
             self.assertEqual(first["status"], "APPROVED")
 
             updated_product = ["1", "Glass Updated", "", "10.00", "2", "active", "2026-01-02 09:00:00"]
             delta = self._make_handover(root, "delta", "RUN-DELTA", "content_changes_since:RUN-BASE",
                                         {"products_materials": [updated_product]})
-            updated = run_transformation(delta, root / "delta-out", config_path, state_dir)
+            updated = self._run_transformation(delta, root / "delta-out", config_path, state_dir)
             self.assertEqual(updated["status"], "APPROVED")
             delta_manifest = json.loads((root / "delta-out" / "manifest.json").read_text())
             product_check = next(check for check in delta_manifest["validation_results"]
@@ -384,12 +433,12 @@ class TransformPackageTests(unittest.TestCase):
             with (root / "delta-out" / "dim_product.csv").open(newline="") as source:
                 self.assertEqual(next(csv.DictReader(source))["product_name"], "Glass Updated")
             with self.assertRaises(TransformationError):
-                run_transformation(delta, root / "delta-replay-out", config_path, state_dir)
+                self._run_transformation(delta, root / "delta-replay-out", config_path, state_dir)
             self.assertFalse((root / "delta-replay-out").exists())
 
             replay = self._make_handover(root, "replay", "RUN-REPLAY", "content_changes_since:RUN-DELTA",
                                          {"products_materials": [updated_product]})
-            replay_result = run_transformation(replay, root / "replay-out", config_path, state_dir)
+            replay_result = self._run_transformation(replay, root / "replay-out", config_path, state_dir)
             self.assertEqual(replay_result["status"], "APPROVED")
             replay_manifest = json.loads((root / "replay-out" / "manifest.json").read_text())
             replay_check = next(check for check in replay_manifest["validation_results"]
@@ -403,22 +452,28 @@ class TransformPackageTests(unittest.TestCase):
             config_path.write_text(json.dumps(self_config()))
             os.chmod(config_path, 0o600)
             base_files = {
-                "products_materials": [["1", "Glass", "", "10.00", "2", "active", "2026-01-01 09:00:00"]],
+                "products_materials": [["1", " Glass ", "", "10.00", "2", "active", "2026-01-01 09:00:00"]],
                 "orders": [["10", "", "2026-01-05", "delivered", "20.00"]],
                 "order_items": [["100", "10", "1", "2", "10.00"]],
             }
             baseline = self._make_handover(root, "baseline", "RUN-AGG-BASE", "full_snapshot", base_files)
             state_dir = root / "state"
-            run_transformation(baseline, root / "baseline-out", config_path, state_dir)
+            self._run_transformation(baseline, root / "baseline-out", config_path, state_dir)
 
             delta = self._make_handover(
                 root, "delta", "RUN-AGG-DELTA", "content_changes_since:RUN-AGG-BASE",
-                {"orders": [["10", "", "2026-01-05", "delivered", "30.00"]],
+                {"orders": [["10", "", "2026-01-05", " delivered ", "30.00"]],
                  "order_items": [["100", "10", "1", "3", "10.00"]]},
             )
             output = root / "delta-out"
-            result = run_transformation(delta, output, config_path, state_dir)
+            result = self._run_transformation(delta, output, config_path, state_dir)
             self.assertEqual(result["status"], "APPROVED")
+            delta_manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(delta_manifest["records_modified"], {
+                "products_materials": 0, "inventory": 0, "orders": 1,
+                "order_items": 0, "stock_movements": 0,
+            })
+            self.assertEqual(delta_manifest["rules_applied"], {"C-01": 1})
 
             with (output / "dim_order.csv").open(newline="") as source:
                 orders = list(csv.DictReader(source))
@@ -450,7 +505,7 @@ class TransformPackageTests(unittest.TestCase):
             }
             handover = self._make_handover(root, "bad-row", "RUN-QUARANTINE", "full_snapshot", files)
             output = root / "output"
-            result = run_transformation(handover, output, config_path, root / "state")
+            result = self._run_transformation(handover, output, config_path, root / "state")
             self.assertEqual(result["status"], "MANUAL REVIEW")
             self.assertFalse((output / "handover_ready.json").exists())
             profile = json.loads((output / "profile_report.json").read_text())
@@ -491,13 +546,17 @@ class TransformPackageTests(unittest.TestCase):
 
             output, state_dir = root / "output", root / "state"
             with patch("smartstock_pipeline.transform._validate_outputs", side_effect=with_critical_failure):
-                result = run_transformation(handover, output, config_path, state_dir)
+                result = self._run_transformation(handover, output, config_path, state_dir)
 
             self.assertEqual(result["status"], "REJECTED")
             validation_report = json.loads((output / "validation_report.json").read_text())
             self.assertEqual(validation_report["status"], "FAIL")
             self.assertTrue(any(item["check_id"] == "V-TEST-CRITICAL" and item["result"] == "FAIL"
                                 for item in validation_report["checks"]))
+            run_manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(run_manifest["error_code"], "CRITICAL_VALIDATION_FAILURE")
+            self.assertIn("V-TEST-CRITICAL", run_manifest["error_message"])
+            self.assertEqual(validation_report["failure_reasons"][0]["code"], "CRITICAL_VALIDATION_FAILURE")
             self.assertFalse((output / "handover_ready.json").exists())
             self.assertFalse((state_dir / "reference_state.json").exists())
 

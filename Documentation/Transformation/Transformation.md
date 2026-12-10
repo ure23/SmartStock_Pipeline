@@ -303,7 +303,7 @@ Each batch creates a transformation-level manifest and run log. Example values b
 | `records_output` | Number of unique accepted row-level outputs | Integer |
 | `records_rejected` | Quarantined invalid rows | Integer |
 | `records_duplicates_removed` | Duplicate extra copies removed with evidence | Integer |
-| `records_modified` | Unique retained rows changed by cleaning | Integer |
+| `records_modified` | Unique input rows changed by cleaning in this run, not all rows in cumulative reference state | Integer by table |
 | `rules_applied` | Counts of modifications/rejections by rule | `{ "C-01": 4, "C-08": 1 }` (illustrative) |
 | `records_excluded` | Valid rows excluded from particular metrics | Count by rule/status |
 | `validation_results` | Check IDs, counts, outcome | `V-01: PASS` (illustrative) |
@@ -312,7 +312,7 @@ Each batch creates a transformation-level manifest and run log. Example values b
 | `transformation_version` | Exact script/config version | Git commit or tagged version |
 | `output_manifest` | Output paths, row counts, schema version, checksums | JSON metadata |
 
-**Implemented output:** each transformation run writes a restricted output directory containing `manifest.json`, `profile_report.json`, `validation_report.json`, `quarantine.csv`, `exclusion_audit.json`, nine dataset CSVs, and their checksums. The manifest records run/batch lineage, counts, rule statistics, configuration hash, validation results, and duration. Separate operational event logging and automated retention cleanup are not implemented here. The transformation module is manually invoked; it does not copy Stage 1 logs.
+**Implemented output:** each transformation attempt writes a restricted output directory containing `manifest.json`, `profile_report.json`, `validation_report.json`, `quarantine.csv`, `exclusion_audit.json`, nine dataset CSVs, and their checksums. The manifest records run/batch lineage, per-batch input/accept/reject/modified counts, rule statistics scoped to the incoming batch, configuration hash, validation results, duration, and a pointer to the run log. Critical validation failures include a stable error code and the failed check IDs; pre-publication exceptions are stored in the failure manifest. The required owner-only `--log-dir` contains one owner-only `<run_id>/` directory per attempt with a machine-readable `manifest.json`, append-only `events.jsonl`, `validation_report.json`, and `output_info.json`. Started, validation-completed, output-published, and failed-attempt events are recorded, including when no output package is published. The transformer is manually invoked and does not copy Stage 1 logs. Automated retention cleanup is not implemented, and deployment must choose the approved log root/retention procedure.
 
 ## 9. Log Retention, Rejected Data, and Access
 

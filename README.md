@@ -146,10 +146,10 @@ python -m smartstock_pipeline.transform \
   --input-dir /secure/path/approved-stage1-batch \
   --output-dir /secure/path/new-stage2-run \
   --config /secure/path/approved-transform-config.json \
-  --state-dir /secure/path/stage2-reference-state
+  --state-dir /secure/path/stage2-reference-state --log-dir /secure/path/transformation-logs
 ```
 
-Before transformation, Stage 2 writes a restricted `profile_report.json` for each table with per-column null/format metrics and rule-linked affected counts and percentages, without source cell values. Outputs also include nine loader-contract CSVs, a validation report, quarantine/exclusion audit, manifest/checksums, and acceptance metadata. A ready marker and reference-state advancement are written only for an approved result. The module has synthetic unit/package tests; this documentation does not claim a client-data run or business approval.
+Before transformation, Stage 2 writes a restricted `profile_report.json` for each table with per-column null/format metrics and rule-linked affected counts and percentages, without source cell values. Outputs also include nine loader-contract CSVs, a validation report, quarantine/exclusion audit, manifest/checksums, and acceptance metadata. A separate per-run subdirectory under `--log-dir` contains run metadata, structured events, the validation report, and output information; failed attempts are recorded there without publishing a ready marker or advancing approved reference state. Both the log root and each run directory must be owner-only. A ready marker and reference-state advancement are written only for an approved result. The module has synthetic unit/package tests; this documentation does not claim a client-data run or business approval. Automated log-retention cleanup is not implemented; the deployment owner must choose the approved log path and retention process.
 
 ## Unit tests
 

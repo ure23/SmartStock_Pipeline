@@ -293,12 +293,12 @@ Validate the input filenames, required columns, key relationships, and convertib
 | **V-07 Join cardinality** | Order/product lookups | Prevent row multiplication | Each accepted order item yields exactly one joined fact row | Critical |
 | **V-08 Aggregation reconciliation** | Monthly demand/sales and stock summaries | Detect inflated/missing measures | Demand and movement aggregates equal eligible contributing fact quantities; monthly sales sums equal eligible **order-level `orders.total_amount` values counted once per `order_id`** | Critical |
 | **V-09 Exclusion audit** | Status filtering, duplicate/quarantined rows | Ensure exclusions are explained | Excluded counts and rule/reason codes fully logged | Critical |
-| **V-10 Rejection threshold** | All processed row-level inputs | Control overall quality | `rejected_rows / input_rows <= 1%` (proposed predeclared threshold; see Section 10) | Warning/Review above threshold; any unresolved critical integrity failure stops |
+| **V-10 Rejection threshold** | All processed row-level inputs | Control overall quality | `rejected_rows / input_rows <= 1%` (adopted project default; see Section 10) | Warning/Review above threshold; any unresolved critical integrity failure stops |
 | **V-11 Order-vs-line comparison** | `orders.total_amount` vs associated line sum | Identify possible differences | Record discrepancy count and totals; investigate because discounts, adjustments, fees, and payment behavior are **not fully represented** in this extraction contract | Non-critical warning unless project verifies equality is required |
 
 **Reconciliation details:** For latest-state merging, account for incoming unique inserts, updates that replace existing keyed records, unchanged replays, duplicates, and quarantined input rows separately; do not label a valid update as a second sale. Do not use `input_rows = output_aggregate_rows + rejected_rows` for grouped outputs. Instead reconcile eligible contributing source/fact rows and quantity/amount totals, because many items intentionally produce one aggregate row. For joins, validate the parent key uniqueness and join row cardinality. Filtered-out records are counted by status and reason; cleaning modifications are counted separately as `records_modified`, not rejected.
 
-**Verification evidence:** synthetic profile/package tests cover value-free counts, percentages, all five tables, rule IDs, and no-source-value serialization. A synthetic approved package exercises the output manifest and checks V-01 through V-11; the current repository suite passed 101 tests on 2026-12-10. Fast/slow classification is covered at the 9/10-unit boundary. No client-derived package was transformed, so actual batch counts, client profiling, and business acceptance remain unverified.
+**Verification evidence:** synthetic profile/package tests cover value-free counts, percentages, all five tables, rule IDs, and no-source-value serialization. A synthetic approved package exercises the output manifest and checks V-01 through V-11; the current repository suite passed 103 tests on 2026-12-10. Fast/slow classification is covered at the 9/10-unit boundary; the V-10 gate and final handover decision are covered at 1%/2%. No client-derived package was transformed, so actual batch counts, client profiling, and business acceptance remain unverified.
 
 ## 8. Transformation Metadata and Log Specification
 
@@ -376,7 +376,7 @@ Stage 1 owns extraction logs (source retrieval, extraction completeness, and sou
 
 ## 10. Transformation Acceptance and Handover Rules
 
-**Predeclared proposed rejection limit:** **1%** of row-level input records in a logical batch, counting truly quarantined/rejected records but not rows that were cleaned and retained. This conservative initial threshold is intended to detect significant data-quality issues while permitting isolated recoverable invalid records. The team must approve it **before** observing actual rejection rates; it is not an observed result.
+**Rejection-threshold decision (2026-12-10):** Following the project owner's instruction to resolve the open policy, adopt **1%** of row-level input records in a logical batch as the default limit. Count only rows actually rejected/quarantined; do not count rows that were cleaned and retained. At or below 1%, the batch may be automatically approved only if all critical checks pass and no other review warning exists. Above 1%, hold the batch for manual review. The explicitly configured threshold remains overridable only through an approved policy update, and each run records its effective value. This is a project default, not an observed rejection rate or evidence of client/business acceptance.
 
 | Condition | Acceptance criteria | Pipeline action | Decision / responsible role |
 | --- | --- | --- | --- |
@@ -422,7 +422,7 @@ Update this summary only with actual run evidence. Synthetic test results do not
 
 ## Expected Output and Implementation Checklist
 
-The transformation implementation and its synthetic tests are in place. Current evidence is limited to synthetic fixtures; actual client profiling, approved business configuration, an authorized client-data run, and production/business acceptance remain open requirements.
+The transformation implementation and its synthetic tests are in place. Current evidence is limited to synthetic fixtures; client-specific source mappings, actual client profiling, an authorized client-data run, and production/business acceptance remain open requirements.
 
 - [x] Verify and document the Stage 1 input filenames, handover marker/acceptance files, run-ID lineage, and extraction-window contract.
 - [ ] Confirm the business-approved order-status/movement mappings and source/reporting timezone for client data.
@@ -430,7 +430,7 @@ The transformation implementation and its synthetic tests are in place. Current 
 - [x] Implement and synthetically test cleaning, standardization, joins, derived columns, and aggregates.
 - [ ] Confirm client-source sales eligibility/status mappings.
 - [x] Adopt the 10-unit-per-product-month fast/slow classification default; synthetic boundary test covers 9 vs. 10 units.
-- [ ] Approve the rejection threshold for client-data acceptance.
+- [x] Adopt the 1% rejected-row-share project default; synthetic V-10 boundary test covers 1% vs. 2%.
 - [ ] Verify whether source movements distinguish purchases from other stock-in movements.
 - [x] Exercise V-01–V-11 on synthetic packages; validate and retain evidence for an authorized actual batch separately.
 - [x] Generate a synthetic output package for Stage 3 contract verification; an approved client-data handover remains unverified.

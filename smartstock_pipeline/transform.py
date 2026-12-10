@@ -39,8 +39,9 @@ OUTPUT_HEADERS = {
     "agg_monthly_product_movement": ("movement_month", "product_id", "quantity_in", "quantity_out"),
     "agg_annual_stock_in": ("movement_year", "product_id", "quantity_in"),
 }
-RULE_VERSION = "stage2-v2"
+RULE_VERSION = "stage2-v3"
 DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY = 10
+DEFAULT_REJECTION_THRESHOLD = 0.01
 
 class TransformationError(ValueError):
     """Input, configuration, or validation prevents a safe transformation."""
@@ -83,7 +84,7 @@ def _load_config(path: str | Path) -> dict[str, Any]:
     config = _json(Path(path).expanduser())
     _secure_file(Path(path).expanduser())
     required = {"reporting_timezone", "source_timezone", "order_status_map",
-                "eligible_sales_statuses", "movement_type_map", "rejection_threshold"}
+                "eligible_sales_statuses", "movement_type_map"}
     missing = sorted(required - set(config))
     if missing:
         raise TransformationError("Configuration is missing required keys: " + ", ".join(missing))
@@ -104,9 +105,10 @@ def _load_config(path: str | Path) -> dict[str, Any]:
         raise TransformationError("movement_type_map must be an object")
     if any(direction not in {"IN", "OUT"} for direction in config["movement_type_map"].values()):
         raise TransformationError("movement_type_map values must be IN or OUT")
+    config.setdefault("rejection_threshold", DEFAULT_REJECTION_THRESHOLD)
     threshold = config["rejection_threshold"]
     if isinstance(threshold, bool) or not isinstance(threshold, (int, float)) or not 0 <= threshold <= 1:
-        raise TransformationError("rejection_threshold must be an explicitly configured fraction from 0 to 1")
+        raise TransformationError("rejection_threshold must be a fraction from 0 to 1")
     config.setdefault("fast_moving_min_monthly_quantity", DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY)
     fast = config["fast_moving_min_monthly_quantity"]
     if isinstance(fast, bool) or not isinstance(fast, int) or fast < 1:

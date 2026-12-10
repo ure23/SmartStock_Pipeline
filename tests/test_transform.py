@@ -11,6 +11,7 @@ from unittest.mock import patch
 from smartstock_pipeline.transform import (
     OUTPUT_HEADERS,
     DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY,
+    DEFAULT_REJECTION_THRESHOLD,
     TransformationError,
     _load_config,
     _apply_package,
@@ -71,17 +72,24 @@ class TransformUnitTests(unittest.TestCase):
                 "order_status_map": {"delivered": "DELIVERED"},
                 "eligible_sales_statuses": ["DELIVERED"],
                 "movement_type_map": {},
-                "rejection_threshold": 0.1,
             }
             path.write_text(json.dumps(config))
             os.chmod(path, 0o600)
             self.assertEqual(_load_config(path)["fast_moving_min_monthly_quantity"],
                              DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY)
+            self.assertEqual(_load_config(path)["rejection_threshold"], DEFAULT_REJECTION_THRESHOLD)
 
             config["fast_moving_min_monthly_quantity"] = None
             path.write_text(json.dumps(config))
             os.chmod(path, 0o600)
             with self.assertRaisesRegex(TransformationError, "positive integer"):
+                _load_config(path)
+
+            config["fast_moving_min_monthly_quantity"] = DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY
+            config["rejection_threshold"] = None
+            path.write_text(json.dumps(config))
+            os.chmod(path, 0o600)
+            with self.assertRaisesRegex(TransformationError, "fraction from 0 to 1"):
                 _load_config(path)
 
     def test_fast_moving_classification_uses_inclusive_monthly_threshold(self):
@@ -93,6 +101,17 @@ class TransformUnitTests(unittest.TestCase):
         self.state["order_items"]["100"]["quantity"] = "10"
         outputs, _stats, _quarantine = _transform(self.state, config)
         self.assertEqual(outputs["agg_monthly_product_demand"][0]["movement_class"], "FAST_MOVING")
+
+    def test_rejection_threshold_uses_inclusive_one_percent_boundary(self):
+        outputs, stats, _quarantine = _transform(self.state, self.config)
+        stats.update({"batch_input_rows": {"orders": 100}, "batch_rejected_rows": 1,
+                      "rejection_threshold": DEFAULT_REJECTION_THRESHOLD})
+        checks = {item["check_id"]: item for item in _validate_outputs(outputs, stats)}
+        self.assertEqual(checks["V-10"]["result"], "PASS")
+
+        stats["batch_rejected_rows"] = 2
+        checks = {item["check_id"]: item for item in _validate_outputs(outputs, stats)}
+        self.assertEqual(checks["V-10"]["result"], "FAIL")
 
     def test_transform_outputs_and_reconciles_business_metrics(self):
         outputs, stats, quarantine = _transform(self.state, self.config)
@@ -307,7 +326,7 @@ class TransformPackageTests(unittest.TestCase):
             config_path = root / "config.json"
             config = {"reporting_timezone": "Asia/Manila", "source_timezone": "Asia/Manila",
                       "order_status_map": {"delivered": "DELIVERED"}, "eligible_sales_statuses": ["DELIVERED"],
-                      "movement_type_map": {}, "rejection_threshold": 0.1}
+                      "movement_type_map": {}}
             config_path.write_text(json.dumps(config)); os.chmod(config_path, 0o600)
             state_dir, output = root / "state", root / "output"
             result = self._run_transformation(handover, output, config_path, state_dir)
@@ -328,6 +347,7 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual(profile_findings["P-01c"]["affected_count"], 1)
             manifest = json.loads((output / "manifest.json").read_text())
             self.assertEqual(manifest["fast_moving_min_monthly_quantity"], DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY)
+            self.assertEqual(manifest["rejection_threshold"], DEFAULT_REJECTION_THRESHOLD)
             self.assertEqual(manifest["rules_applied"], {"C-01": 2})
             self.assertEqual(manifest["records_modified"], {
                 "products_materials": 1, "inventory": 0, "orders": 1,
@@ -437,6 +457,32 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual([event["event"] for event in failure_events], ["run_started", "run_failed"])
             self.assertEqual(json.loads((run_directories[0] / "validation_report.json").read_text())["status"], "FAIL")
             self.assertFalse(json.loads((run_directories[0] / "output_info.json").read_text())["available"])
+
+    def test_rejection_default_controls_final_acceptance_at_one_percent_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(self_config()))
+            os.chmod(config_path, 0o600)
+
+            for rejected_count, expected_status in ((1, "APPROVED"), (2, "MANUAL REVIEW")):
+                order_rows = [
+                    [str(order_id), "", "2026-01-05",
+                     "unmapped-status" if order_id <= rejected_count else "delivered", "0.00"]
+                    for order_id in range(1, 101)
+                ]
+                handover = self._make_handover(
+                    root, f"input-{rejected_count}", f"RUN-THRESHOLD-{rejected_count}", "full_snapshot",
+                    {"orders": order_rows},
+                )
+                output, state_dir = root / f"output-{rejected_count}", root / f"state-{rejected_count}"
+                result = self._run_transformation(handover, output, config_path, state_dir)
+                self.assertEqual(result["status"], expected_status)
+                validation = json.loads((output / "validation_report.json").read_text())
+                v10 = next(check for check in validation["checks"] if check["check_id"] == "V-10")
+                self.assertEqual(v10["rejection_rate"], rejected_count / 100)
+                self.assertEqual(v10["threshold"], DEFAULT_REJECTION_THRESHOLD)
+                self.assertEqual((output / "handover_ready.json").exists(), rejected_count == 1)
 
     def test_incremental_approved_update_and_unchanged_replay_are_reconciled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -598,7 +644,7 @@ class TransformPackageTests(unittest.TestCase):
 def self_config():
     return {"reporting_timezone": "Asia/Manila", "source_timezone": "Asia/Manila",
             "order_status_map": {"delivered": "DELIVERED"}, "eligible_sales_statuses": ["DELIVERED"],
-            "movement_type_map": {}, "rejection_threshold": 0.1}
+            "movement_type_map": {}}
 
 
 def stat_mode(path):

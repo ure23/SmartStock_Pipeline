@@ -396,6 +396,48 @@ class TransformPackageTests(unittest.TestCase):
                                 if check["check_id"] == "V-01:products_materials")
             self.assertEqual(replay_check["accepted_unchanged_replay_rows"], 1)
 
+    def test_incremental_update_rebuilds_historical_aggregates_without_duplicate_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(self_config()))
+            os.chmod(config_path, 0o600)
+            base_files = {
+                "products_materials": [["1", "Glass", "", "10.00", "2", "active", "2026-01-01 09:00:00"]],
+                "orders": [["10", "", "2026-01-05", "delivered", "20.00"]],
+                "order_items": [["100", "10", "1", "2", "10.00"]],
+            }
+            baseline = self._make_handover(root, "baseline", "RUN-AGG-BASE", "full_snapshot", base_files)
+            state_dir = root / "state"
+            run_transformation(baseline, root / "baseline-out", config_path, state_dir)
+
+            delta = self._make_handover(
+                root, "delta", "RUN-AGG-DELTA", "content_changes_since:RUN-AGG-BASE",
+                {"orders": [["10", "", "2026-01-05", "delivered", "30.00"]],
+                 "order_items": [["100", "10", "1", "3", "10.00"]]},
+            )
+            output = root / "delta-out"
+            result = run_transformation(delta, output, config_path, state_dir)
+            self.assertEqual(result["status"], "APPROVED")
+
+            with (output / "dim_order.csv").open(newline="") as source:
+                orders = list(csv.DictReader(source))
+            with (output / "fact_order_item.csv").open(newline="") as source:
+                items = list(csv.DictReader(source))
+            with (output / "agg_monthly_order_sales.csv").open(newline="") as source:
+                sales = list(csv.DictReader(source))
+            with (output / "agg_monthly_product_demand.csv").open(newline="") as source:
+                demand = list(csv.DictReader(source))
+
+            self.assertEqual(len(orders), 1)
+            self.assertEqual(len(items), 1)
+            self.assertEqual(len(sales), 1)
+            self.assertEqual((sales[0]["order_count"], sales[0]["sales_amount"]), ("1", "30.00"))
+            self.assertEqual(len(demand), 1)
+            self.assertEqual(demand[0]["quantity_sold"], "3")
+            validation = json.loads((output / "validation_report.json").read_text())
+            self.assertEqual(validation["status"], "PASS")
+
     def test_quarantine_rows_include_batch_run_and_rule_lineage(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

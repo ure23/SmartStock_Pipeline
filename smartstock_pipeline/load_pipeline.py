@@ -270,54 +270,191 @@ def _change_counts(cursor: psycopg.Cursor[Any], dataset: Dataset, incoming: int)
             "records_deleted": previous - matched}
 
 
-def _validate_rows(cursor: psycopg.Cursor[Any], run_id: str) -> None:
+def _row_rejections(
+    cursor: psycopg.Cursor[Any], dataset: Dataset, run_id: str, predicate: sql.Composable,
+    *, check_id: str, reason_code: str, field: str | None = None,
+) -> list[dict[str, Any]]:
+    table = sql.Identifier("stage_" + dataset.name)
+    keys = sql.SQL(", ").join(sql.Identifier(name) for name in dataset.primary_key)
+    rows = cursor.execute(
+        sql.SQL("SELECT source_record_number, {} FROM {} WHERE {} ORDER BY source_record_number").format(
+            keys, table, predicate
+        )
+    ).fetchall()
+    rejected_at = datetime.now(timezone.utc).isoformat()
+    results = []
+    for row in rows:
+        record_key = {name: value for name, value in zip(dataset.primary_key, row[1:]) if value is not None}
+        item = {
+            "load_run_id": run_id,
+            "table_name": dataset.name,
+            "source_file": dataset.name + ".csv",
+            "source_record_number": row[0],
+            "record_key": record_key,
+            "check_id": check_id,
+            "reason_code": reason_code,
+            "rejected_at": rejected_at,
+        }
+        if field:
+            item["field"] = field
+        results.append(item)
+    return results
+
+
+def _duplicate_key_rejections(
+    cursor: psycopg.Cursor[Any], dataset: Dataset, run_id: str,
+) -> list[dict[str, Any]]:
+    table = sql.Identifier("stage_" + dataset.name)
+    grouped_keys = sql.SQL(", ").join(sql.Identifier(name) for name in dataset.primary_key)
+    target_keys = sql.SQL(", ").join(
+        sql.SQL("target.{}").format(sql.Identifier(name)) for name in dataset.primary_key
+    )
+    same_key = sql.SQL(" AND ").join(
+        sql.SQL("target.{} IS NOT DISTINCT FROM duplicate.{}").format(
+            sql.Identifier(name), sql.Identifier(name)
+        ) for name in dataset.primary_key
+    )
+    rows = cursor.execute(
+        sql.SQL(
+            "SELECT target.source_record_number, {}, duplicate.occurrences "
+            "FROM {} AS target JOIN (SELECT {}, COUNT(*) AS occurrences FROM {} "
+            "GROUP BY {} HAVING COUNT(*) > 1) AS duplicate ON {} "
+            "ORDER BY target.source_record_number"
+        ).format(target_keys, table, grouped_keys, table, grouped_keys, same_key)
+    ).fetchall()
+    rejected_at = datetime.now(timezone.utc).isoformat()
+    return [
+        {
+            "load_run_id": run_id,
+            "table_name": dataset.name,
+            "source_file": dataset.name + ".csv",
+            "source_record_number": row[0],
+            "record_key": {name: value for name, value in zip(dataset.primary_key, row[1:-1])
+                           if value is not None},
+            "check_id": "L-PRE-09",
+            "reason_code": "DUPLICATE_PRIMARY_KEY",
+            "duplicate_occurrences": row[-1],
+            "rejected_at": rejected_at,
+        }
+        for row in rows
+    ]
+
+
+def _copy_error_rejection(
+    exc: psycopg.Error, run_id: str, dataset: Dataset, path: Path,
+) -> dict[str, Any] | None:
+    diagnostic = getattr(exc, "diag", None)
+    context = getattr(diagnostic, "context", None) or str(exc)
+    match = re.search(r"COPY\s+stage_[A-Za-z0-9_]+,\s*line\s+(\d+)", context, re.IGNORECASE)
+    if not match:
+        return None
+    field_match = re.search(r"\bcolumn\s+([A-Za-z_][A-Za-z_0-9]*)\s*:", context, re.IGNORECASE)
+    field = field_match.group(1) if field_match and field_match.group(1) in dataset.columns else None
+    sqlstate = getattr(exc, "sqlstate", None) or getattr(diagnostic, "sqlstate", None)
+    item: dict[str, Any] = {
+        "load_run_id": run_id,
+        "table_name": dataset.name,
+        "source_file": path.name,
+        "source_line_number": int(match.group(1)),
+        "check_id": "L-PRE-03",
+        "reason_code": "COPY_DATA_ERROR",
+        "error_code": sqlstate if isinstance(sqlstate, str) else "COPY_ERROR",
+        "rejected_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if field:
+        item["field"] = field
+    return item
+
+
+def _validate_rows(cursor: psycopg.Cursor[Any], run_id: str) -> list[dict[str, Any]]:
+    rejections: list[dict[str, Any]] = []
     for dataset in DATASETS:
-        table = sql.Identifier("stage_" + dataset.name)
-        pk = sql.SQL(", ").join(sql.Identifier(name) for name in dataset.primary_key)
-        duplicate = cursor.execute(
-            sql.SQL("SELECT 1 FROM {} GROUP BY {} HAVING COUNT(*) > 1 LIMIT 1").format(table, pk)
-        ).fetchone()
-        if duplicate:
-            raise LoadError(f"Duplicate primary key in {dataset.name}")
-        null_predicate = sql.SQL(" OR ").join(sql.SQL("{} IS NULL").format(sql.Identifier(col)) for col in dataset.primary_key)
-        if cursor.execute(sql.SQL("SELECT 1 FROM {} WHERE {} LIMIT 1").format(table, null_predicate)).fetchone():
-            raise LoadError(f"Null primary key in {dataset.name}")
+        rejections.extend(_duplicate_key_rejections(cursor, dataset, run_id))
+        null_predicate = sql.SQL(" OR ").join(
+            sql.SQL("{} IS NULL").format(sql.Identifier(col)) for col in dataset.primary_key
+        )
+        rejections.extend(_row_rejections(
+            cursor, dataset, run_id, null_predicate, check_id="L-PRE-09", reason_code="NULL_PRIMARY_KEY"
+        ))
         required_non_pk = [column for column in REQUIRED_COLUMNS[dataset.name]
                            if column not in dataset.primary_key]
         if required_non_pk:
             required_nulls = sql.SQL(" OR ").join(
                 sql.SQL("{} IS NULL").format(sql.Identifier(column)) for column in required_non_pk
             )
-            if cursor.execute(sql.SQL("SELECT 1 FROM {} WHERE {} LIMIT 1").format(table, required_nulls)).fetchone():
-                raise LoadError(f"Required field is null in {dataset.name}")
+            rejections.extend(_row_rejections(
+                cursor, dataset, run_id, required_nulls,
+                check_id="L-PRE-09", reason_code="REQUIRED_FIELD_NULL",
+            ))
         for col, parent, parent_col in dataset.foreign_keys:
-            missing = cursor.execute(
-                sql.SQL("SELECT 1 FROM {} child LEFT JOIN {} parent ON child.{} = parent.{} WHERE child.{} IS NOT NULL AND parent.{} IS NULL LIMIT 1").format(
-                    table, sql.Identifier("stage_" + parent), sql.Identifier(col), sql.Identifier(parent_col), sql.Identifier(col), sql.Identifier(parent_col)
+            child_table = sql.Identifier("stage_" + dataset.name)
+            parent_table = sql.Identifier("stage_" + parent)
+            key_columns = sql.SQL(", ").join(
+                sql.SQL("child.{}").format(sql.Identifier(name)) for name in dataset.primary_key
+            )
+            rows = cursor.execute(
+                sql.SQL(
+                    "SELECT child.source_record_number, {} FROM {} child "
+                    "LEFT JOIN {} parent ON child.{} = parent.{} "
+                    "WHERE child.{} IS NOT NULL AND parent.{} IS NULL "
+                    "ORDER BY child.source_record_number"
+                ).format(
+                    key_columns, child_table, parent_table, sql.Identifier(col),
+                    sql.Identifier(parent_col), sql.Identifier(col), sql.Identifier(parent_col),
                 )
-            ).fetchone()
-            if missing:
-                raise LoadError(f"Orphan {col} reference in {dataset.name}")
-    if cursor.execute("SELECT 1 FROM stage_fact_order_item WHERE quantity <= 0 OR unit_price < 0 OR line_amount < 0 LIMIT 1").fetchone():
-        raise LoadError("Invalid quantity or amount in fact_order_item")
-    if cursor.execute("SELECT 1 FROM stage_fact_inventory_snapshot WHERE quantity_on_hand < 0 OR reorder_level < 0 LIMIT 1").fetchone():
-        raise LoadError("Invalid quantity in fact_inventory_snapshot")
-    if cursor.execute("SELECT 1 FROM stage_fact_stock_movement WHERE quantity <= 0 OR movement_direction NOT IN ('IN', 'OUT') LIMIT 1").fetchone():
-        raise LoadError("Invalid movement in fact_stock_movement")
-    if cursor.execute("SELECT 1 FROM stage_agg_monthly_product_demand WHERE quantity_sold < 0 LIMIT 1").fetchone():
-        raise LoadError("Invalid quantity_sold in agg_monthly_product_demand")
-    if cursor.execute("SELECT 1 FROM stage_agg_monthly_order_sales WHERE order_count < 0 OR sales_amount < 0 LIMIT 1").fetchone():
-        raise LoadError("Invalid sales aggregate")
-    if cursor.execute("SELECT 1 FROM stage_agg_monthly_product_movement WHERE quantity_in < 0 OR quantity_out < 0 LIMIT 1").fetchone():
-        raise LoadError("Invalid movement aggregate")
-    if cursor.execute("SELECT 1 FROM stage_agg_annual_stock_in WHERE quantity_in < 0 LIMIT 1").fetchone():
-        raise LoadError("Invalid annual stock-in aggregate")
-    # All transformed columns are compared against exact input CSV values by COPY;
-    # manifest digests, row counts, key checks, and FK checks are fail-closed.
-    del run_id
+            ).fetchall()
+            rejected_at = datetime.now(timezone.utc).isoformat()
+            rejections.extend({
+                "load_run_id": run_id,
+                "table_name": dataset.name,
+                "source_file": dataset.name + ".csv",
+                "source_record_number": row[0],
+                "record_key": {name: value for name, value in zip(dataset.primary_key, row[1:])
+                               if value is not None},
+                "check_id": "L-PRE-10",
+                "reason_code": "ORPHAN_FOREIGN_KEY",
+                "field": col,
+                "rejected_at": rejected_at,
+            } for row in rows)
+
+    invalid_rules: dict[str, tuple[tuple[sql.Composable, str, str], ...]] = {
+        "fact_order_item": (
+            (sql.SQL("quantity <= 0"), "INVALID_QUANTITY", "quantity"),
+            (sql.SQL("unit_price < 0"), "INVALID_AMOUNT", "unit_price"),
+            (sql.SQL("line_amount < 0"), "INVALID_AMOUNT", "line_amount"),
+        ),
+        "fact_inventory_snapshot": (
+            (sql.SQL("quantity_on_hand < 0"), "INVALID_QUANTITY", "quantity_on_hand"),
+            (sql.SQL("reorder_level < 0"), "INVALID_QUANTITY", "reorder_level"),
+        ),
+        "fact_stock_movement": (
+            (sql.SQL("quantity <= 0"), "INVALID_QUANTITY", "quantity"),
+            (sql.SQL("movement_direction NOT IN ('IN', 'OUT')"), "INVALID_MOVEMENT_DIRECTION", "movement_direction"),
+        ),
+        "agg_monthly_product_demand": ((sql.SQL("quantity_sold < 0"), "INVALID_QUANTITY", "quantity_sold"),),
+        "agg_monthly_order_sales": (
+            (sql.SQL("order_count < 0"), "INVALID_QUANTITY", "order_count"),
+            (sql.SQL("sales_amount < 0"), "INVALID_AMOUNT", "sales_amount"),
+        ),
+        "agg_monthly_product_movement": (
+            (sql.SQL("quantity_in < 0"), "INVALID_QUANTITY", "quantity_in"),
+            (sql.SQL("quantity_out < 0"), "INVALID_QUANTITY", "quantity_out"),
+        ),
+        "agg_annual_stock_in": ((sql.SQL("quantity_in < 0"), "INVALID_QUANTITY", "quantity_in"),),
+    }
+    for dataset_name, rules in invalid_rules.items():
+        dataset = DATASET_BY_NAME[dataset_name]
+        for predicate, reason_code, field in rules:
+            rejections.extend(_row_rejections(
+                cursor, dataset, run_id, predicate,
+                check_id="L-PRE-09", reason_code=reason_code, field=field,
+            ))
+    # The source row values remain in the approved handover only. Audit records
+    # retain identifiers/locators and reason codes, never rejected cell values.
+    return rejections
 
 
-def load_pipeline(input_dir: Path, *, config: DatabaseConfig | None = None) -> dict[str, Any]:
+def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = None) -> dict[str, Any]:
     manifest, paths, counts, manifest_digest = validate_handover(input_dir)
     run_id = "LOAD-" + str(uuid.uuid4())
     batch_id = manifest["batch_id"]
@@ -375,7 +512,9 @@ def load_pipeline(input_dir: Path, *, config: DatabaseConfig | None = None) -> d
                     ])
                     for dataset in DATASETS:
                         stage_name = "stage_" + dataset.name
-                        cursor.execute(sql.SQL("CREATE TEMP TABLE {} ({}) ON COMMIT DROP").format(
+                        cursor.execute(sql.SQL(
+                            "CREATE TEMP TABLE {} (source_record_number BIGINT GENERATED ALWAYS AS IDENTITY, {}) ON COMMIT DROP"
+                        ).format(
                             sql.Identifier(stage_name), sql.SQL(dataset.definition)
                         ))
                     for dataset in DATASETS:
@@ -383,10 +522,36 @@ def load_pipeline(input_dir: Path, *, config: DatabaseConfig | None = None) -> d
                             sql.Identifier("stage_" + dataset.name),
                             sql.SQL(", ").join(sql.Identifier(col) for col in dataset.columns),
                         )
-                        with cursor.copy(copy_query) as copy, paths[dataset.name].open("rb") as source:
-                            for chunk in iter(lambda: source.read(1024 * 1024), b""):
-                                copy.write(chunk)
-                    _validate_rows(cursor, run_id)
+                        try:
+                            with cursor.copy(copy_query) as copy, paths[dataset.name].open("rb") as source:
+                                for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                                    copy.write(chunk)
+                        except psycopg.Error as copy_error:
+                            rejection = _copy_error_rejection(
+                                copy_error, run_id, dataset, paths[dataset.name]
+                            )
+                            if rejection:
+                                report.append({
+                                    "check_id": "L-PRE-03",
+                                    "result": "FAIL",
+                                    "rejected_record_count": 1,
+                                    "rejected_records": [rejection],
+                                })
+                                raise LoadError("Typed staging COPY rejected an input record") from copy_error
+                            raise
+                    rejected_records = _validate_rows(cursor, run_id)
+                    if rejected_records:
+                        affected_rows = {
+                            (item["table_name"], item.get("source_record_number"))
+                            for item in rejected_records
+                        }
+                        report.append({
+                            "check_id": "L-PRE-09/10",
+                            "result": "FAIL",
+                            "rejected_record_count": len(affected_rows),
+                            "rejected_records": rejected_records,
+                        })
+                        raise LoadError("Staged row validation rejected input records")
                     report.extend([
                         {"check_id": "L-PRE-09", "result": "PASS", "detail": "staging key and required-value checks passed"},
                         {"check_id": "L-PRE-10", "result": "PASS", "detail": "staging foreign-key checks passed"},
@@ -471,6 +636,36 @@ def load_pipeline(input_dir: Path, *, config: DatabaseConfig | None = None) -> d
         raise
     finally:
         connection.close()
+
+
+LOAD_RETRY_DELAYS_SECONDS = (300, 600)
+RETRYABLE_SQLSTATES = {"40001", "40P01", "55P03"}
+
+
+def _is_retryable_database_error(exc: Exception) -> bool:
+    current: BaseException | None = exc
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        if isinstance(current, (DatabaseConnectionError, psycopg.OperationalError)):
+            return True
+        sqlstate = getattr(current, "sqlstate", None)
+        if isinstance(sqlstate, str) and (sqlstate.startswith("08") or sqlstate in RETRYABLE_SQLSTATES):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def load_pipeline(input_dir: Path, *, config: DatabaseConfig | None = None) -> dict[str, Any]:
+    """Load a handover, retrying transient database failures twice per policy."""
+    for attempt in range(len(LOAD_RETRY_DELAYS_SECONDS) + 1):
+        try:
+            return _load_pipeline_attempt(input_dir, config=config)
+        except Exception as exc:
+            if attempt >= len(LOAD_RETRY_DELAYS_SECONDS) or not _is_retryable_database_error(exc):
+                raise
+            time.sleep(LOAD_RETRY_DELAYS_SECONDS[attempt])
+    raise AssertionError("unreachable retry loop exit")
 
 
 def _load_env_file(path: Path) -> DatabaseConfig:

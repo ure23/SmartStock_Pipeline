@@ -188,11 +188,15 @@ Run the isolated synthetic PostgreSQL integration check with:
 The test reads owner-only settings from `/root/tmp/SmartStock_Pipeline/.env`
 (override with `SMARTSTOCK_TEST_ENV_FILE`), creates and drops only a uniquely
 named `smartstock_pipeline_test_*` database on the loopback Pipeline service,
-and uses synthetic fixtures only. The current test also verifies durable
-run/table audit records, same-manifest duplicate skipping, failed-batch audit,
-foreign-key rejection, and rollback preservation. It does not load, inspect, or
-export client-derived transformation files. Run it only when creation and
-deletion of that disposable test database are specifically authorized. The loader uses database-backed audit records; scheduled execution, notifications, retention cleanup, and row-level quarantine are not implemented.
+and uses synthetic fixtures only. The E2E test verifies durable run/table audit
+records, sanitized references for rejected FK, duplicate-key, and typed-COPY
+rows, same-manifest duplicate skipping, and rollback preservation. The retry
+unit tests cover transient-error classification and the 5/10-minute backoff
+without waiting. It does not load, inspect, or export client-derived
+transformation files. Run it only when creation and deletion of that disposable
+test database are specifically authorized. The loader uses database-backed
+audit records; scheduled execution, notifications, retention cleanup, and raw
+row-quarantine files are not implemented.
 
 ## PostgreSQL end-to-end test
 

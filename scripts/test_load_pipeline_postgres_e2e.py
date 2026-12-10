@@ -15,7 +15,7 @@ import psycopg
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from smartstock_pipeline.db import DatabaseConfig  # noqa: E402
+from smartstock_pipeline.db import DatabaseConfig, connect  # noqa: E402
 from smartstock_pipeline.load_pipeline import DATASETS, LoadError, load_pipeline  # noqa: E402
 
 
@@ -32,7 +32,10 @@ def read_env(path: Path) -> dict[str, str]:
     return values
 
 
-def make_handover(path: Path, *, label: str, orphan: bool = False) -> None:
+def make_handover(
+    path: Path, *, label: str, orphan: bool = False, invalid_price: bool = False,
+    duplicate_product: bool = False,
+) -> None:
     path.mkdir(mode=0o700)
     manifest = {
         "schema_version": "1",
@@ -45,7 +48,7 @@ def make_handover(path: Path, *, label: str, orphan: bool = False) -> None:
         "datasets": {},
     }
     rows = {
-        "dim_product": [[1, f"Synthetic {label}", "Demo", "2.50", 3, "active", "2026-01-01 00:00:00"]],
+        "dim_product": [[1, f"Synthetic {label}", "Demo", "not-a-price" if invalid_price else "2.50", 3, "active", "2026-01-01 00:00:00"]],
         "dim_order": [[10, 99, "2026-01-02", "SYNTHETIC", "5.00"]],
         "fact_order_item": [[20, 10, 999 if orphan else 1, "2026-01-02", "SYNTHETIC", 2, "2.50", "5.00"]],
         "fact_inventory_snapshot": [],
@@ -55,6 +58,8 @@ def make_handover(path: Path, *, label: str, orphan: bool = False) -> None:
         "agg_monthly_product_movement": [],
         "agg_annual_stock_in": [],
     }
+    if duplicate_product:
+        rows["dim_product"].append([1, f"Synthetic duplicate {label}", "Demo", "2.50", 3, "active", "2026-01-01 00:00:00"])
     for dataset in DATASETS:
         filename = dataset.name + ".csv"
         output = path / filename
@@ -165,7 +170,7 @@ def main() -> int:
         try:
             load_pipeline(bad, config=app)
         except LoadError as exc:
-            assert "Orphan product_id" in str(exc)
+            assert "Staged row validation rejected input records" in str(exc)
         else:
             raise AssertionError("Orphan fact row unexpectedly loaded")
         with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
@@ -174,12 +179,61 @@ def main() -> int:
             failed_run = conn.execute("SELECT status, error_code FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1").fetchone()
             assert failed_run == ("FAILED", "LoadError")
             assert conn.execute("SELECT COUNT(*) FROM pipeline_audit.load_table_log WHERE load_run_id = (SELECT load_run_id FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1) AND status = 'FAILED'").fetchone() == (9,)
-        print("synthetic PostgreSQL loader E2E: snapshot committed; identical duplicate skipped; changed duplicate rejected; FK failure audited; prior snapshot preserved")
+            validation = conn.execute("SELECT validation_report FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+            orphan = next(item for entry in validation for item in entry.get("rejected_records", []))
+            assert orphan["load_run_id"] == conn.execute("SELECT load_run_id FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-invalid' ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+            assert orphan["table_name"] == "fact_order_item"
+            assert orphan["source_file"] == "fact_order_item.csv"
+            assert orphan["source_record_number"] == 1
+            assert orphan["record_key"] == {"order_item_id": 20}
+            assert orphan["reason_code"] == "ORPHAN_FOREIGN_KEY"
+            assert "999" not in json.dumps(validation)
+            assert "Synthetic invalid" not in json.dumps(validation)
+
+        bad_type = scratch / "bad-type"
+        make_handover(bad_type, label="bad-type", invalid_price=True)
+        try:
+            load_pipeline(bad_type, config=app)
+        except LoadError as exc:
+            assert "Typed staging COPY" in str(exc)
+        else:
+            raise AssertionError("Invalid numeric input unexpectedly loaded")
+        with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic initial",)
+            validation = conn.execute("SELECT validation_report FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-bad-type' ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+            entry = next(item for item in validation if item["check_id"] == "L-PRE-03" and item["result"] == "FAIL")
+            rejected = entry["rejected_records"][0]
+            assert rejected["source_file"] == "dim_product.csv"
+            assert rejected["source_line_number"] == 2
+            assert rejected["field"] == "unit_price"
+            assert rejected["error_code"] == "22P02"
+            assert "not-a-price" not in json.dumps(validation)
+
+        duplicate_keys = scratch / "duplicate-keys"
+        make_handover(duplicate_keys, label="duplicate-keys", duplicate_product=True)
+        try:
+            load_pipeline(duplicate_keys, config=app)
+        except LoadError as exc:
+            assert "Staged row validation rejected input records" in str(exc)
+        else:
+            raise AssertionError("Duplicate staged primary keys unexpectedly loaded")
+        with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic initial",)
+            validation = conn.execute("SELECT validation_report FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-duplicate-keys' ORDER BY started_at DESC LIMIT 1").fetchone()[0]
+            duplicates = [item for entry in validation for item in entry.get("rejected_records", [])]
+            assert [item["source_record_number"] for item in duplicates] == [1, 2]
+            assert all(item["record_key"] == {"product_id": 1} for item in duplicates)
+            assert all(item["reason_code"] == "DUPLICATE_PRIMARY_KEY" for item in duplicates)
+            assert "Synthetic duplicate duplicate-keys" not in json.dumps(validation)
+        print("synthetic PostgreSQL loader E2E: snapshot committed; duplicate skipped/rejected; FK and typed-COPY row references audited without rejected values; prior snapshot preserved")
         return 0
     finally:
         if created:
             with psycopg.connect(host=admin.host, port=admin.port, dbname=admin.dbname, user=admin.user, password=admin.password, connect_timeout=5, autocommit=True) as conn:
                 conn.execute(psycopg.sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(psycopg.sql.Identifier(test_db)))
+            with connect(admin) as conn:
+                if conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (test_db,)).fetchone():
+                    raise AssertionError("Disposable PostgreSQL test database was not removed")
         import shutil
         shutil.rmtree(scratch, ignore_errors=True)
 

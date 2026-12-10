@@ -4,7 +4,7 @@
 
 **Pipeline Stage:** Stage 3 – Data Load
 
-**Documentation Status:** Target schema, transactional loader, validation, audit registry, and duplicate-batch handling are implemented locally. Production/client-data loading, scheduled operation, retention automation, and formal Stage 3 acceptance are not verified.
+**Documentation Status:** Target schema, transactional loader, validation, audit registry, duplicate-batch handling, sanitized rejected-record references, and transient database retries are implemented locally. Production/client-data loading, scheduled operation, retry-window enforcement, retention automation, and formal Stage 3 acceptance are not verified.
 
 ## Implementation checkpoint — 2026-12-10
 
@@ -12,8 +12,10 @@
 tables with their keys, foreign keys, checks, and supporting indexes.
 `smartstock_pipeline/load_pipeline.py` accepts only a checksum-verified,
 approved, full-cumulative nine-file handover; it stages through PostgreSQL COPY,
-validates rows and references, replaces the snapshot in dependency order, and
-reconciles row counts and business-column values within one transaction.
+validates rows and references, replaces the snapshot in dependency order, and reconciles row counts and business-column values within one transaction. The
+audit report stores row identifiers/source locators, check and reason codes, and
+timestamps without storing rejected cell values. Transient database failures
+receive two automatic retries after 5 and 10 minutes; invalid input is not retried.
 
 The machine-readable handover contract is: `manifest.json` with `status` equal
 to `SUCCESS`, `snapshot_type` equal to `FULL_CUMULATIVE`, non-empty `run_id` and
@@ -25,7 +27,7 @@ and `batch_id`, and may include `manifest_sha256` (if present it must match).
 This is the current Stage 3 input contract; it does not authorize reading a
 client-derived package during synthetic verification.
 
-Synthetic-only verification on 2026-12-10: nine focused handover tests and all 90 repository unit tests passed. A fresh, isolated PostgreSQL 17 cluster E2E committed a nine-table synthetic snapshot; verified exact duplicate skip, changed-content reuse rejection, persisted success/failure audit rows, orphan-FK failure, and preservation of the prior snapshot. The E2E used only synthetic data in a temporary local cluster. No client-derived package was loaded. Do not report operational or business acceptance from synthetic verification.
+Synthetic-only verification on 2026-12-10: nine focused handover tests and all 95 repository unit tests passed. A fresh disposable database on the dedicated loopback-only PostgreSQL 16 Pipeline service committed a nine-table synthetic snapshot; verified identical duplicate skip, changed-content reuse rejection, persisted success/failure audit rows, sanitized FK/duplicate/type-error record references, and preservation of the prior snapshot. Fast retry unit tests cover transient error classification, retry limit, non-retryable failures, and the documented backoff without waiting. No client-derived package was loaded. Do not report operational or business acceptance from synthetic verification.
 
 The audit schema adds `pipeline_audit.load_runs`, `pipeline_audit.load_table_log`,
 and `pipeline_audit.committed_batches`. A run-start row is committed before
@@ -587,7 +589,7 @@ The values above represent field formats and illustrative examples rather than a
 
 ### 6.2 Log Storage
 
-The following locations are proposed for storing load metadata and execution logs.
+The following locations store load metadata and execution records in the current loader implementation.
 
 | Log Type | Storage Location |
 | --- | --- |
@@ -596,7 +598,7 @@ The following locations are proposed for storing load metadata and execution log
 | Per-Table Load Metadata | `pipeline_audit.load_table_log` |
 | Committed Batch Registry | `pipeline_audit.committed_batches` |
 | Validation Results | JSONB `validation_report` in `pipeline_audit.load_runs` |
-| Rejected Records | No row-level quarantine is written by Stage 3; failures are batch-atomic and audit metadata is value-free |
+| Rejected Record References | Value-free row references and reason codes in JSONB `validation_report`; raw rejected rows are not copied into audit storage |
 
 Successful batch metadata must be committed together with the target database changes. Failed execution logs must be recorded separately to preserve troubleshooting information after rollback.
 
@@ -624,7 +626,7 @@ Load audit rows support monitoring and troubleshooting. Retention limits and cle
 | --- | --- | --- | --- |
 | Operational Load Logs | Policy pending | No separate file log | No scheduled retention cleanup is implemented. |
 | Detailed Validation and Audit Logs | Policy pending | `pipeline_audit` schema | Retention and archival require owner-approved policy. |
-| Rejected Records | Not stored row-by-row | None | Stage 3 records sanitized batch failure metadata only; the approved input remains the source for correction. |
+| Rejected Record References | Policy pending | JSONB `validation_report` in `pipeline_audit.load_runs` | Stores identifiers, source locators, codes, and timestamps only; no rejected cell values or row-quarantine files are retained. Access follows audit-schema grants. |
 | Committed Batch Registry | Until an approved retention policy exists | `pipeline_audit.committed_batches` | Prevents same-batch duplicate loads. |
 | Approved Transformation Files | Until recovery and retention requirements are satisfied | Restricted transformation handover directory | Supports recovery and rerunning of failed batches. |
 
@@ -632,19 +634,16 @@ Records involved in unresolved incidents, audits, or recovery activities must be
 
 ### 7.2 Rejected Data Management
 
-The loader currently rejects a batch atomically and does not persist rejected row values. It stores only sanitized run status, error class, validation identifiers, and row counts in the audit schema; it does not create a row-level quarantine file.
+The loader rejects the entire batch atomically and does not persist rejected cell values. For each detected row-level validation or typed-COPY data failure, the run's JSONB `validation_report` stores a sanitized record reference: `load_run_id`, target table, approved input file and record/line locator, available primary-key values, check/reason code, optional field and SQLSTATE, and rejection timestamp. The parent `load_runs` row supplies the transformation run ID and batch ID. These audit references are stored in the restricted PostgreSQL audit schema; no rejected-row data file or row-level quarantine table is created. Database/driver exception text and source cell values are not stored.
 
 Each rejected record must include the following information:
 
-- Load run ID
-- Transformation run ID
-- Batch ID
-- Target table name
-- Record identifier or match key
-- Rejection reason
-- Error code or error message
+- Load run ID (with transformation run ID and batch ID available through `load_runs`)
+- Target table name and approved input filename
+- Source data-record number or CSV source-line number
+- Available record identifier or primary-key match key
+- Check ID, rejection reason code, and optional field/error code
 - Rejection timestamp
-- Reference to the approved input record
 
 Rejected records must not be included in the published target database.
 
@@ -692,9 +691,9 @@ The acceptance decision is based on the results of pre-load validation, post-loa
 | --- | --- | --- | --- | --- | --- |
 | All validation checks pass | All critical checks pass, record counts reconcile, and no records are rejected | APPROVED | Commit the transaction, record the successful batch, and publish the data | Automatic | Pipeline Loader |
 | Non-critical warning | All critical checks pass but one or more non-critical warnings exist | MANUAL REVIEW | Hold publication and request manual review | Manual | Project Lead or Data Quality Reviewer |
-| Critical validation failure | One or more critical checks fail | REJECTED | Roll back the transaction, record the failure, and notify the project team | Automatic | Pipeline Loader |
+| Critical validation failure | One or more critical checks fail | REJECTED | Roll back the transaction, record the failure, and return a nonzero CLI result | Automatic | Pipeline Loader |
 | Record reconciliation failure | Loaded records or aggregate values do not match the approved input | REJECTED | Roll back the entire batch and investigate the discrepancy | Automatic | Pipeline Loader and Project Developer |
-| Temporary database failure | Database connection or locking issue prevents completion | FAILED | Retry within the approved retry limit | Automatic | Pipeline Loader |
+| Temporary database failure | Database connection or locking issue prevents completion | FAILED | Retry twice with the documented backoff, then return a nonzero CLI result | Automatic | Pipeline Loader |
 | Duplicate successful batch | Batch ID and manifest checksum match a previously successful load | SKIPPED_DUPLICATE | Skip loading and record the duplicate batch attempt | Automatic | Pipeline Loader |
 | Incompatible schema | Incoming columns or data types do not match the approved target contract | REJECTED | Stop loading and request correction | Automatic | Project Developer |
 
@@ -774,11 +773,11 @@ Retries are permitted only for temporary technical failures, such as database co
 | Initial Attempt | None | Execute the scheduled loading process. |
 | Retry 1 | 5 minutes | Retry using the same approved transformed datasets. |
 | Retry 2 | 10 minutes | Perform the final automatic retry. |
-| After Retry Limit | Not applicable | Mark the batch as FAILED and notify the project team. |
+| After Retry Limit | Not applicable | Keep the final attempt FAILED and return a nonzero CLI result. Notification automation is not implemented. |
 
-The maximum number of automatic retries is two after the initial attempt.
+The maximum number of automatic retries is two after the initial attempt. Retryable failures include connection errors, SQLSTATE class `08`, and PostgreSQL codes `40001`, `40P01`, and `55P03`. The foreground CLI waits 5 or 10 minutes before retrying. Each attempt that reaches audit registration is recorded under its own load-run ID. A retry that reconnects checks `committed_batches`; an earlier attempt that committed despite a lost client connection is therefore recorded as an identical duplicate instead of applying the snapshot again.
 
-Retries must remain within the approved loading window. If insufficient time remains, the loading process must be deferred and reported to the project team.
+The loader does not currently receive a loading-window deadline, so it cannot enforce the approved-window limit. Start it only when the approved window can accommodate the retry delays; automated window-aware deferral remains unimplemented.
 
 Invalid data, missing files, and incompatible schemas must not be automatically retried without correction.
 

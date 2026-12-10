@@ -242,9 +242,9 @@ class TransformPackageTests(unittest.TestCase):
             handover = root / "input"
             handover.mkdir(mode=0o700)
             files = {
-                "products_materials": [["1", "Glass", "", "10.00", "2", "active", "2026-01-01 09:00:00"]],
+                "products_materials": [["1", "  Glass  ", "", "10.00", "2", "active", "2026-01-01T09:00:00"]],
                 "inventory": [],
-                "orders": [["1", "", "2026-01-05", "delivered", "10.00"]],
+                "orders": [["1", "", "2026-01-05", " delivered ", "10.00"]],
                 "order_items": [["1", "1", "1", "1", "10.00"]],
                 "stock_movements": [],
             }
@@ -283,7 +283,12 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual(profile["tables"]["products_materials"]["row_count"], 1)
             for finding in profile["findings"]:
                 self.assertTrue({"affected_count", "total_records", "affected_percent", "rules"} <= set(finding))
+            profile_findings = {item["issue_id"]: item for item in profile["findings"]}
+            self.assertEqual(profile_findings["P-01"]["affected_count"], 1)
+            self.assertEqual(profile_findings["P-01c"]["affected_count"], 1)
             manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["rules_applied"], {"C-01": 2})
+            self.assertEqual(manifest["records_modified"], {"products_materials": 1, "orders": 1})
             check_ids = {item["check_id"] for item in manifest["validation_results"]}
             self.assertTrue({"V-04", "V-05", "V-08", "V-09", "V-11"} <= check_ids)
             self.assertEqual(manifest["batch_id"], run_id)
@@ -306,6 +311,13 @@ class TransformPackageTests(unittest.TestCase):
                 quarantine = list(csv.DictReader(source))
             self.assertEqual(quarantine, [])
             self.assertEqual(json.loads((output / "exclusion_audit.json").read_text()), [])
+            with (output / "dim_product.csv").open(newline="") as source:
+                product = next(csv.DictReader(source))
+            self.assertEqual(product["product_name"], "Glass")
+            self.assertEqual(product["updated_at"], "2026-01-01 09:00:00+08:00")
+            with (output / "dim_order.csv").open(newline="") as source:
+                order = next(csv.DictReader(source))
+            self.assertEqual(order["order_status"], "DELIVERED")
             with (output / "agg_monthly_order_sales.csv").open(newline="") as source:
                 rows = list(csv.DictReader(source))
             self.assertEqual(rows[0]["sales_amount"], "10.00")

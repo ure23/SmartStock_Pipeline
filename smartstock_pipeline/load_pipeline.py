@@ -7,23 +7,31 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import stat
 import sys
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn, Sequence
+from contextlib import contextmanager
 
 import psycopg
 from psycopg import sql
 
 from .db import DatabaseConfig, DatabaseConnectionError, connect
+from .run_metadata import safe_error_summary
 
 
 class LoadError(ValueError):
     """Raised when a handover is invalid or a warehouse load cannot be accepted."""
+
+    def __init__(self, message: str, *, storage_check: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.storage_check = storage_check
 
 
 def _parse_aware_timestamp(value: Any, field: str) -> datetime:
@@ -91,6 +99,193 @@ def _read_json(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise LoadError(f"Metadata must be a JSON object: {path.name}")
     return value
+
+
+def _secure_load_log_dir(path: Path) -> Path:
+    """Create/verify the caller-selected private Stage 3 log directory."""
+    directory = Path(path).expanduser()
+    if directory.is_symlink():
+        raise LoadError("Load log location must not be a symbolic link")
+    if not directory.exists():
+        directory.mkdir(mode=0o700, parents=True, exist_ok=False)
+    try:
+        info = directory.lstat()
+    except OSError as exc:
+        raise LoadError("Load log location is unavailable") from exc
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+            or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700):
+        raise LoadError("Load log directory must be owned by the current user and mode 0700")
+    return directory
+
+
+def _write_load_log(directory: Path, run_id: str, record: dict[str, Any]) -> Path:
+    """Atomically write a private, value-free JSON record for one load attempt."""
+    path = directory / f"{run_id}.json"
+    if path.exists() or path.is_symlink():
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
+                or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o600):
+            raise LoadError("Existing load log is not a private regular file")
+    temporary = directory / f".{run_id}.{uuid.uuid4().hex}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(temporary, flags, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as target:
+            json.dump(record, target, ensure_ascii=False, sort_keys=True)
+            target.write("\n")
+            target.flush()
+            os.fsync(target.fileno())
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+        raise
+    return path
+
+
+def _check_storage_capacity(
+    handover_dir: Path,
+    storage_check_paths: Sequence[Path] | None,
+    minimum_free_bytes: int | None,
+    log_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Require free-space measurements for handover staging and target filesystems."""
+
+    checked: list[dict[str, Any]] = []
+
+    def fail(message: str, failed_filesystem: dict[str, Any] | None = None) -> NoReturn:
+        filesystems = [*checked]
+        if failed_filesystem is not None:
+            filesystems.append(failed_filesystem)
+        raise LoadError(
+            message,
+            storage_check={
+                "check_id": "L-PRE-07",
+                "severity": "CRITICAL",
+                "result": "FAIL",
+                "filesystems": filesystems,
+            },
+        )
+
+    if (isinstance(minimum_free_bytes, bool) or not isinstance(minimum_free_bytes, int)
+            or minimum_free_bytes <= 0):
+        fail("An operator-approved positive minimum-free-bytes value is required")
+    if not storage_check_paths:
+        fail("At least one target --storage-check-path is required")
+
+    candidates = [("handover_staging", Path(handover_dir).expanduser())]
+    candidates.extend((f"target_storage_{index}", Path(path).expanduser())
+                      for index, path in enumerate(storage_check_paths, start=1))
+    if log_dir is not None:
+        candidates.append(("local_load_logs", Path(log_dir).expanduser()))
+    for role, path in candidates:
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            fail("Storage check path is unavailable for L-PRE-07", {
+                "filesystem_role": role,
+                "error_code": type(exc).__name__,
+                "result": "FAIL",
+            })
+        if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            fail("Storage check path must be a real directory for L-PRE-07", {
+                "filesystem_role": role,
+                "error_code": "INVALID_PATH",
+                "result": "FAIL",
+            })
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError as exc:
+            fail("Could not measure available storage for L-PRE-07", {
+                "filesystem_role": role,
+                "error_code": type(exc).__name__,
+                "result": "FAIL",
+            })
+        if usage.free < minimum_free_bytes:
+            fail("Available storage is below the operator-approved reserve (L-PRE-07)", {
+                "filesystem_role": role,
+                "available_bytes": usage.free,
+                "required_free_bytes": minimum_free_bytes,
+                "result": "FAIL",
+            })
+        checked.append({
+            "filesystem_role": role,
+            "available_bytes": usage.free,
+            "required_free_bytes": minimum_free_bytes,
+            "result": "PASS",
+        })
+    return {
+        "check_id": "L-PRE-07",
+        "severity": "CRITICAL",
+        "result": "PASS",
+        "filesystems": checked,
+    }
+
+
+def _failed_table_counts(
+    table_counts: dict[str, Any], context: dict[str, Any] | None,
+) -> dict[str, dict[str, int]]:
+    """Summarize failed rows without copying source values into the local log."""
+    source_counts = context.get("counts", {}) if context else {}
+    rows_written = context.get("rows_written", {}) if context else {}
+    report = context.get("report", []) if context else []
+    rejected_rows: dict[str, set[Any]] = {}
+    for entry in report:
+        for item in entry.get("rejected_records", []):
+            table_name = item.get("table_name")
+            row_ref = item.get("source_record_number", item.get("source_line_number"))
+            if table_name in table_counts and row_ref is not None:
+                rejected_rows.setdefault(table_name, set()).add(row_ref)
+
+    summarized: dict[str, dict[str, int]] = {}
+    for table_name, item in table_counts.items():
+        received = int(source_counts.get(table_name, item.get("received", 0)))
+        rejected = len(rejected_rows.get(table_name, set()))
+        rolled_back = int(rows_written.get(table_name, 0))
+        summarized[table_name] = {
+            "received": received,
+            "loaded": 0,
+            "rejected": rejected,
+            "unprocessed": max(0, received - rejected - rolled_back),
+            "rolled_back": rolled_back,
+        }
+    return summarized
+
+
+def _safe_error_code(exc: BaseException) -> str:
+    """Return a SQLSTATE when available, otherwise the exception class only."""
+    current: BaseException | None = exc
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        sqlstate = getattr(current, "sqlstate", None)
+        if isinstance(sqlstate, str) and re.fullmatch(r"[0-9A-Z]{5}", sqlstate):
+            return sqlstate
+        current = current.__cause__ or current.__context__
+    return type(exc).__name__
+
+
+def _affected_tables(context: dict[str, Any] | None) -> list[str]:
+    if not context:
+        return []
+    return sorted({
+        item["table_name"]
+        for entry in context.get("report", [])
+        for item in entry.get("rejected_records", [])
+        if item.get("table_name") in DATASET_BY_NAME
+    })
+
+
+@contextmanager
+def _transaction(connection):
+    """Keep writes behind psycopg's rollback-on-exception transaction context."""
+    with connection.transaction():
+        yield
 
 
 def validate_handover(input_dir: Path) -> tuple[dict[str, Any], dict[str, Path], dict[str, int], str]:
@@ -452,6 +647,23 @@ def _change_counts(cursor: psycopg.Cursor[Any], dataset: Dataset, incoming: int)
             "records_deleted": previous - matched}
 
 
+def _insert_staged_dataset(cursor: psycopg.Cursor[Any], dataset: Dataset, batch_id: str) -> int:
+    """Insert one validated staging table into its full-snapshot target."""
+    target_cols = sql.SQL(", ").join(
+        [*(sql.Identifier(column) for column in dataset.columns),
+         sql.Identifier("batch_id"), sql.Identifier("loaded_at")]
+    )
+    select_cols = sql.SQL(", ").join(sql.Identifier(column) for column in dataset.columns)
+    cursor.execute(
+        sql.SQL("INSERT INTO warehouse.{} ({}) SELECT {}, %s, CURRENT_TIMESTAMP FROM {}").format(
+            sql.Identifier(dataset.name), target_cols, select_cols,
+            sql.Identifier("stage_" + dataset.name),
+        ),
+        (batch_id,),
+    )
+    return cursor.rowcount
+
+
 def _row_rejections(
     cursor: psycopg.Cursor[Any], dataset: Dataset, run_id: str, predicate: sql.Composable,
     *, check_id: str, reason_code: str, field: str | None = None,
@@ -636,9 +848,15 @@ def _validate_rows(cursor: psycopg.Cursor[Any], run_id: str) -> list[dict[str, A
     return rejections
 
 
-def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = None) -> dict[str, Any]:
+def _load_pipeline_attempt(
+    input_dir: Path,
+    *,
+    config: DatabaseConfig | None = None,
+    run_id: str | None = None,
+    storage_report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     manifest, paths, counts, manifest_digest = validate_handover(input_dir)
-    run_id = "LOAD-" + str(uuid.uuid4())
+    run_id = run_id or ("LOAD-" + str(uuid.uuid4()))
     code_version = _code_version()
     batch_id = manifest["batch_id"]
     transformation_run_id = manifest["run_id"]
@@ -646,12 +864,12 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
     started_clock = time.monotonic()
     connection = connect(config)
     run_registered = False
-    report: list[dict[str, Any]] = []
+    report: list[dict[str, Any]] = [storage_report] if storage_report is not None else []
     rows_written: dict[str, int] = {}
     try:
         # Persist STARTED independently so the load transaction can roll back
         # without losing the final failure record.
-        with connection.transaction():
+        with _transaction(connection):
             with connection.cursor() as cursor:
                 _assert_audit_schema(cursor)
                 cursor.execute(
@@ -664,7 +882,7 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
         run_registered = True
 
         skipped = False
-        with connection.transaction():
+        with _transaction(connection):
             with connection.cursor() as cursor:
                 cursor.execute("SELECT pg_advisory_xact_lock(hashtext('smartstock_pipeline:warehouse_load'))")
                 _assert_target_schema(cursor)
@@ -757,16 +975,9 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
                     for name in ("dim_product", "dim_order"):
                         cursor.execute(sql.SQL("DELETE FROM warehouse.{}").format(sql.Identifier(name)))
                     for dataset in DATASETS:
-                        target_cols = sql.SQL(", ").join(
-                            [*(sql.Identifier(c) for c in dataset.columns), sql.Identifier("batch_id"), sql.Identifier("loaded_at")]
-                        )
-                        select_cols = sql.SQL(", ").join(sql.Identifier(c) for c in dataset.columns)
-                        cursor.execute(
-                            sql.SQL("INSERT INTO warehouse.{} ({}) SELECT {}, %s, CURRENT_TIMESTAMP FROM {}").format(
-                                sql.Identifier(dataset.name), target_cols, select_cols, sql.Identifier("stage_" + dataset.name)
-                            ), (batch_id,),
-                        )
-                        rows_written[dataset.name] = counts[dataset.name]
+                        rows_written[dataset.name] = _insert_staged_dataset(cursor, dataset, batch_id)
+                        if rows_written[dataset.name] != counts[dataset.name]:
+                            raise LoadError(f"Insert count mismatch for {dataset.name}")
                         actual = cursor.execute(sql.SQL("SELECT COUNT(*) FROM warehouse.{}").format(
                             sql.Identifier(dataset.name))).fetchone()[0]
                         if actual != counts[dataset.name]:
@@ -826,11 +1037,20 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
             "validation_report": report,
         }
     except Exception as exc:
+        failure_context = {
+            "counts": counts,
+            "rows_written": rows_written.copy(),
+            "report": report.copy(),
+        }
+        try:
+            setattr(exc, "load_failure_context", failure_context)
+        except (AttributeError, TypeError):
+            pass
         if run_registered:
             # Do not persist driver exception text: it can contain row values or
             # server details. Error class and a generic reason are sufficient.
             try:
-                with connection.transaction():
+                with _transaction(connection):
                     with connection.cursor() as cursor:
                         cursor.execute(
                             """UPDATE pipeline_audit.load_runs SET status = 'FAILED', ended_at = %s,
@@ -838,7 +1058,7 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
                                error_code = %s, error_message = %s WHERE load_run_id = %s""",
                             (datetime.now(timezone.utc), int((time.monotonic() - started_clock) * 1000),
                              json.dumps(report + [{"check_id": "LOAD", "result": "FAIL"}]),
-                             type(exc).__name__, "Load did not commit; inspect restricted database diagnostics.", run_id),
+                             _safe_error_code(exc), "Load did not commit; inspect restricted database diagnostics.", run_id),
                         )
                         rejected_rows: dict[str, set[Any]] = {}
                         for entry in report:
@@ -860,7 +1080,12 @@ def _load_pipeline_attempt(input_dir: Path, *, config: DatabaseConfig | None = N
                                 (run_id, name, received, rejected, unprocessed, rolled_back),
                             )
             except Exception as audit_exc:
-                raise LoadError("Load failed and its audit failure record could not be persisted") from audit_exc
+                audit_failure = LoadError("Load failed and its audit failure record could not be persisted")
+                try:
+                    setattr(audit_failure, "load_failure_context", failure_context)
+                except (AttributeError, TypeError):
+                    pass
+                raise audit_failure from audit_exc
         raise
     finally:
         connection.close()
@@ -884,15 +1109,125 @@ def _is_retryable_database_error(exc: Exception) -> bool:
     return False
 
 
-def load_pipeline(input_dir: Path, *, config: DatabaseConfig | None = None) -> dict[str, Any]:
-    """Load a handover, retrying transient database failures twice per policy."""
+def load_pipeline(
+    input_dir: Path,
+    *,
+    config: DatabaseConfig | None = None,
+    storage_check_paths: Sequence[Path] | None = None,
+    minimum_free_bytes: int | None = None,
+    log_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Load an approved handover after explicit storage and private-log preflight."""
+    if log_dir is None:
+        raise LoadError("An explicit owner-only --log-dir is required")
+    private_log_dir = _secure_load_log_dir(Path(log_dir))
+    target_database = config.dbname if config is not None else os.getenv("SMARTSTOCK_DB_NAME")
+
     for attempt in range(len(LOAD_RETRY_DELAYS_SECONDS) + 1):
+        run_id = "LOAD-" + str(uuid.uuid4())
+        started_at = datetime.now(timezone.utc)
+        started_clock = time.monotonic()
+        record: dict[str, Any] = {
+            "run_id": run_id,
+            "batch_id": None,
+            "transformation_run_id": None,
+            "target_database": target_database,
+            "target_schema": "warehouse",
+            "code_version": _code_version(),
+            "status": "STARTED",
+            "started_at": started_at.isoformat(),
+            "ended_at": None,
+            "duration_ms": None,
+            "table_counts": {},
+            "storage_check": None,
+            "validation_results": [],
+            "affected_tables": [],
+            "error_code": None,
+            "error_message": None,
+        }
+        log_path = _write_load_log(private_log_dir, run_id, record)
         try:
-            return _load_pipeline_attempt(input_dir, config=config)
+            manifest, _paths, counts, manifest_digest = validate_handover(Path(input_dir))
+            record.update({
+                "batch_id": manifest["batch_id"],
+                "transformation_run_id": manifest["run_id"],
+                "manifest_sha256": manifest_digest,
+                "table_counts": {
+                    name: {
+                        "received": count,
+                        "loaded": 0,
+                        "rejected": 0,
+                        "unprocessed": count,
+                        "rolled_back": 0,
+                    }
+                    for name, count in counts.items()
+                },
+            })
+            storage_report = _check_storage_capacity(
+                Path(input_dir), storage_check_paths, minimum_free_bytes,
+                log_dir=private_log_dir,
+            )
+            record["storage_check"] = storage_report
+            _write_load_log(private_log_dir, run_id, record)
+            result = _load_pipeline_attempt(
+                Path(input_dir), config=config, run_id=run_id,
+                storage_report=storage_report,
+            )
         except Exception as exc:
+            ended_at = datetime.now(timezone.utc)
+            storage_failure = getattr(exc, "storage_check", None)
+            if storage_failure is not None:
+                record["storage_check"] = storage_failure
+            record["table_counts"] = _failed_table_counts(
+                record.get("table_counts", {}), getattr(exc, "load_failure_context", None)
+            )
+            record["affected_tables"] = _affected_tables(
+                getattr(exc, "load_failure_context", None)
+            )
+            record.update({
+                "status": "FAILED",
+                "ended_at": ended_at.isoformat(),
+                "duration_ms": int((time.monotonic() - started_clock) * 1000),
+                "error_code": _safe_error_code(exc),
+                "error_message": safe_error_summary(exc),
+            })
+            try:
+                _write_load_log(private_log_dir, run_id, record)
+            except (OSError, LoadError):
+                raise LoadError("Load failed and its restricted local failure log could not be recorded") from exc
             if attempt >= len(LOAD_RETRY_DELAYS_SECONDS) or not _is_retryable_database_error(exc):
                 raise
             time.sleep(LOAD_RETRY_DELAYS_SECONDS[attempt])
+            continue
+
+        ended_at = datetime.now(timezone.utc)
+        record.update({
+            "status": result["status"],
+            "ended_at": ended_at.isoformat(),
+            "duration_ms": int((time.monotonic() - started_clock) * 1000),
+            "table_counts": {
+                name: {
+                    "received": counts[name],
+                    "loaded": result.get("records_loaded", {}).get(name, 0),
+                    "rejected": 0,
+                    "unprocessed": counts[name] - result.get("records_loaded", {}).get(name, 0),
+                    "rolled_back": 0,
+                }
+                for name in counts
+            },
+            "validation_results": [
+                {key: check[key] for key in ("check_id", "severity", "result", "detail") if key in check}
+                for check in result.get("validation_report", [])
+            ],
+        })
+        try:
+            _write_load_log(private_log_dir, run_id, record)
+            result["log_path"] = str(log_path)
+        except (OSError, LoadError):
+            # The database audit row is committed with the target snapshot and
+            # remains authoritative if the local mirror cannot be finalized.
+            result["log_warning"] = "Database audit is authoritative; local log finalization failed."
+        return result
     raise AssertionError("unreachable retry loop exit")
 
 
@@ -916,14 +1251,26 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Load an approved cumulative Stage 2 handover into PostgreSQL")
     parser.add_argument("--input-dir", required=True, type=Path, help="Directory containing manifest.json, acceptance.json, and nine CSVs")
     parser.add_argument("--env-file", type=Path, default=Path(".env"), help="Owner-only database settings file (default: .env)")
+    parser.add_argument("--storage-check-path", action="append", required=True, type=Path,
+                        help="Host path for each PostgreSQL data/WAL filesystem; repeat for separate filesystems")
+    parser.add_argument("--minimum-free-bytes", required=True, type=int,
+                        help="Operator-approved minimum free bytes required on every checked filesystem")
+    parser.add_argument("--log-dir", required=True, type=Path,
+                        help="Explicit owner-only directory for per-attempt JSON load logs")
     args = parser.parse_args(argv)
     try:
         config = _load_env_file(args.env_file)
-        result = load_pipeline(args.input_dir, config=config)
+        result = load_pipeline(
+            args.input_dir,
+            config=config,
+            storage_check_paths=args.storage_check_path,
+            minimum_free_bytes=args.minimum_free_bytes,
+            log_dir=args.log_dir,
+        )
         print(json.dumps(result, sort_keys=True))
         return 0
     except (LoadError, DatabaseConnectionError, psycopg.Error, OSError, ValueError) as exc:
-        print(f"load failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"load failed: {safe_error_summary(exc)}", file=sys.stderr)
         return 1
 
 

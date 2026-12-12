@@ -159,6 +159,8 @@ Run the unit tests with:
 python -m unittest discover -s tests -v
 ```
 
+The test suite requires the pinned runtime dependencies in `requirements.txt`; install them with `python -m pip install -r requirements.txt`. GitHub Actions runs this database-independent unit suite on pushes and pull requests.
+
 ## Stage 3 warehouse load (synthetic verification only)
 
 Apply the analytical target schema explicitly to the dedicated Pipeline database
@@ -166,8 +168,18 @@ before loading (never run this against Capstone or production data):
 
 ```sh
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f db/warehouse_schema.sql
-python -m smartstock_pipeline.load_pipeline --input-dir /restricted/approved-stage2-run
+python -m smartstock_pipeline.load_pipeline \
+  --input-dir "$APPROVED_STAGE2_HANDOVER" \
+  --storage-check-path "$PGDATA_HOST_PATH" \
+  --minimum-free-bytes "$APPROVED_MIN_FREE_BYTES" \
+  --log-dir "$STAGE3_LOAD_LOG_DIR"
 ```
+
+Set each variable from owner-approved deployment configuration. Add another
+`--storage-check-path "$PGWAL_HOST_PATH"` when PostgreSQL WAL is on a separate
+filesystem. The loader also checks the handover staging and local log filesystems.
+It has no default reserve: an operator-approved positive byte threshold is required
+for every checked path.
 
 The loader accepts only a complete `FULL_CUMULATIVE` package with `SUCCESS`
 `manifest.json`, a matching `APPROVED` `acceptance.json`, and exactly nine
@@ -188,15 +200,18 @@ Run the isolated synthetic PostgreSQL integration check with:
 The test reads owner-only settings from `/root/tmp/SmartStock_Pipeline/.env`
 (override with `SMARTSTOCK_TEST_ENV_FILE`), creates and drops only a uniquely
 named `smartstock_pipeline_test_*` database on the loopback Pipeline service,
-and uses synthetic fixtures only. The E2E test verifies durable run/table audit
+and uses synthetic fixtures only. Before it creates the disposable database,
+provide `SMARTSTOCK_TEST_STORAGE_PATHS` (host-visible PostgreSQL data/WAL path(s),
+separated with the platform path separator) and positive
+`SMARTSTOCK_TEST_MIN_FREE_BYTES`. The E2E test verifies durable run/table audit
 records, sanitized references for rejected FK, duplicate-key, and typed-COPY
 rows, same-manifest duplicate skipping, and rollback preservation. The retry
 unit tests cover transient-error classification and the 5/10-minute backoff
 without waiting. It does not load, inspect, or export client-derived
 transformation files. Run it only when creation and deletion of that disposable
 test database are specifically authorized. The loader uses database-backed
-audit records; scheduled execution, notifications, retention cleanup, and raw
-row-quarantine files are not implemented.
+audit records plus a private local per-attempt JSON log; scheduled execution,
+notifications, retention cleanup, and raw row-quarantine files are not implemented.
 
 ## PostgreSQL end-to-end test
 
@@ -210,7 +225,9 @@ PostgreSQL service with:
 The test requires the owner-only repository `.env` settings and a local
 `smartstock_pipeline` database at `127.0.0.1:15432`. It creates and drops only a
 uniquely named `smartstock_pipeline_test_*` database; it refuses remote hosts or
-other configured source databases. All fixture rows are synthetic. The test
+other configured source databases. It also requires `SMARTSTOCK_TEST_STORAGE_PATHS`
+and positive `SMARTSTOCK_TEST_MIN_FREE_BYTES` before creating the disposable
+database. All fixture rows are synthetic. The test
 checks a five-table baseline, unchanged and changed deltas, deletion tombstones,
 contract headers, private output permissions, changed deltas held for review, review blocking and approval/rejection state transitions, retry after schema repair, failed-schema non-publication and watermark stability, run metadata, and handover-marker recovery. It does not read or export client rows.
 

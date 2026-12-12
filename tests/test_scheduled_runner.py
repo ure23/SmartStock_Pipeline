@@ -1,3 +1,9 @@
+# Author: Kim Eduard Saludes (project owner; original suite tracked in Git history)
+# Additional test changes: Codie (AI assistant), 2026-12-13
+# Date: 2026-12-13
+# Test Suite: Scheduled Runner
+# Description: Test scheduled execution timing, lock handling, and recovery behavior.
+
 from __future__ import annotations
 
 import os

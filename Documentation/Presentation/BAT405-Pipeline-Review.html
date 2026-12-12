@@ -238,9 +238,9 @@
       <article class="verify-item"><span class="mark">1</span><div><h3>Gate and stage</h3><p>Verify manifest, approval, counts, checksums, target schema, and required file set; stage with PostgreSQL COPY.</p></div></article>
       <article class="verify-item"><span class="mark">2</span><div><h3>Check before replacing</h3><p>Validate typed rows, primary keys, foreign-key references, required values, counts, and business-column reconciliation.</p></div></article>
       <article class="verify-item"><span class="mark">3</span><div><h3>Replace atomically</h3><p>Write dimensions before dependent facts/aggregates inside a transaction; critical failure rolls back the candidate snapshot.</p></div></article>
-      <article class="verify-item"><span class="mark">4</span><div><h3>Audit the result</h3><p>Persist run, batch, code version, per-table counters, validation report, timestamps, and failure details in pipeline_audit.</p></div></article>
+      <article class="verify-item"><span class="mark">4</span><div><h3>Audit the result</h3><p>Write a private per-attempt JSON log and persist run, batch, code version, per-table counters, validation results, timestamps, and failure details in pipeline_audit.</p></div></article>
     </div>
-    <div class="callout"><strong>Known gaps</strong><span>Storage-capacity enforcement and unexpected-empty-dataset review are not implemented. Stage 2/3 scheduling and production recovery remain unverified. Out-of-order cumulative snapshots are rejected by both timestamp watermarks and covered by synthetic tests.</span></div>
+    <div class="callout"><strong>Known gaps</strong><span>Storage checks require host-visible paths and a positive caller-supplied reserve; no production reserve is approved. Unexpected-empty-dataset review is not implemented. Stage 2/3 scheduling and production recovery remain unverified. Out-of-order cumulative snapshots are rejected by both timestamp watermarks and covered by synthetic tests.</span></div>
     <div class="footer"><span>Sources: Documentation/Data Load Documentation/DataLoad.md §§3–8 · smartstock_pipeline/load_pipeline.py · scripts/test_load_pipeline_postgres_e2e.py</span><span>06 / 09</span></div>
   </section>
 

@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import psycopg
 
@@ -120,6 +121,26 @@ def make_conflicting_handover(source: Path, path: Path) -> None:
         item.chmod(0o600)
 
 
+def load_options(app: DatabaseConfig, scratch: Path) -> dict[str, Any]:
+    raw_paths = os.environ.get("SMARTSTOCK_TEST_STORAGE_PATHS", "")
+    storage_paths = [Path(item) for item in raw_paths.split(os.pathsep) if item]
+    try:
+        minimum_free_bytes = int(os.environ.get("SMARTSTOCK_TEST_MIN_FREE_BYTES", "0"))
+    except ValueError as exc:
+        raise RuntimeError("SMARTSTOCK_TEST_MIN_FREE_BYTES must be a positive integer") from exc
+    if not storage_paths or minimum_free_bytes <= 0:
+        raise RuntimeError(
+            "Set SMARTSTOCK_TEST_STORAGE_PATHS and a positive SMARTSTOCK_TEST_MIN_FREE_BYTES "
+            "for the disposable PostgreSQL target filesystem"
+        )
+    return {
+        "config": app,
+        "storage_check_paths": storage_paths,
+        "minimum_free_bytes": minimum_free_bytes,
+        "log_dir": scratch / "loader-logs",
+    }
+
+
 def main() -> int:
     env_path = Path(os.environ.get("SMARTSTOCK_TEST_ENV_FILE", "/root/tmp/SmartStock_Pipeline/.env"))
     env = read_env(env_path)
@@ -140,7 +161,8 @@ def main() -> int:
     scratch.mkdir(parents=True, mode=0o700)
     created = False
     try:
-        with psycopg.connect(host=admin.host, port=admin.port, dbname=admin.dbname, user=admin.user, password=admin.password, connect_timeout=5, autocommit=True) as conn:
+        load_kwargs = load_options(app, scratch)
+        with psycopg.connect(host=admin.host, port=admin.port, dbname=admin.dbname, user=admin.user, password=admin_password, connect_timeout=5, autocommit=True) as conn:
             exists = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (test_db,)).fetchone()
             if exists:
                 raise RuntimeError("Unique disposable database unexpectedly exists; refusing to reuse it")
@@ -216,7 +238,7 @@ def main() -> int:
         legacy = scratch / "legacy-missing-watermark"
         make_handover(legacy, label="legacy-check")
         try:
-            load_pipeline(legacy, config=app)
+            load_pipeline(legacy, **load_kwargs)
         except LoadError as exc:
             assert "Out-of-order batch" in str(exc)
         else:
@@ -235,7 +257,7 @@ def main() -> int:
         good = scratch / "good"
         bad = scratch / "bad"
         make_handover(good, label="initial")
-        result = load_pipeline(good, config=app)
+        result = load_pipeline(good, **load_kwargs)
         assert result["status"] == "SUCCESS"
         assert result["code_version"]
         assert result["records_loaded"]["dim_product"] == 1
@@ -263,7 +285,7 @@ def main() -> int:
             assert all(received == loaded + rejected and unprocessed == rolled_back == rejected == 0
                        for received, loaded, rejected, unprocessed, rolled_back in success_counts)
             assert conn.execute("SELECT manifest_sha256 FROM pipeline_audit.committed_batches WHERE batch_id = 'BATCH-initial'").fetchone()[0] == result["manifest_sha256"]
-        duplicate = load_pipeline(good, config=app)
+        duplicate = load_pipeline(good, **load_kwargs)
         assert duplicate["status"] == "SKIPPED_DUPLICATE"
         assert duplicate["records_loaded"]["dim_product"] == 0
         with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
@@ -272,7 +294,7 @@ def main() -> int:
         changed = scratch / "changed"
         make_conflicting_handover(good, changed)
         try:
-            load_pipeline(changed, config=app)
+            load_pipeline(changed, **load_kwargs)
         except LoadError as exc:
             assert "different manifest" in str(exc)
         else:
@@ -283,7 +305,7 @@ def main() -> int:
             assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic initial",)
         make_handover(bad, label="invalid", orphan=True)
         try:
-            load_pipeline(bad, config=app)
+            load_pipeline(bad, **load_kwargs)
         except LoadError as exc:
             assert "Staged row validation rejected input records" in str(exc)
         else:
@@ -321,7 +343,7 @@ def main() -> int:
         bad_type = scratch / "bad-type"
         make_handover(bad_type, label="bad-type", invalid_price=True)
         try:
-            load_pipeline(bad_type, config=app)
+            load_pipeline(bad_type, **load_kwargs)
         except LoadError as exc:
             assert "Typed staging COPY" in str(exc)
         else:
@@ -340,7 +362,7 @@ def main() -> int:
         duplicate_keys = scratch / "duplicate-keys"
         make_handover(duplicate_keys, label="duplicate-keys", duplicate_product=True)
         try:
-            load_pipeline(duplicate_keys, config=app)
+            load_pipeline(duplicate_keys, **load_kwargs)
         except LoadError as exc:
             assert "Staged row validation rejected input records" in str(exc)
         else:
@@ -359,7 +381,7 @@ def main() -> int:
             source_snapshot_created_at="2026-01-02T00:00:00Z",
         )
         newer_manifest = json.loads((newer / "manifest.json").read_text(encoding="utf-8"))
-        newer_result = load_pipeline(newer, config=app)
+        newer_result = load_pipeline(newer, **load_kwargs)
         assert newer_result["status"] == "SUCCESS"
         with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app_password, connect_timeout=5) as conn:
             stored_order = conn.execute(
@@ -378,7 +400,7 @@ def main() -> int:
             source_snapshot_created_at="2025-12-31T23:59:59Z",
         )
         try:
-            load_pipeline(older, config=app)
+            load_pipeline(older, **load_kwargs)
         except LoadError as exc:
             assert "Out-of-order batch" in str(exc)
         else:

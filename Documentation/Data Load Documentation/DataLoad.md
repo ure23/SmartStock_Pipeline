@@ -4,7 +4,13 @@
 
 **Pipeline Stage:** Stage 3 – Data Load
 
-**Documentation Status:** The transactional loader, approved-handover checks, target schema validation, row-level audit references, critical post-load checks, code-version logging, reconciliation, duplicate-batch handling, and transient database retries are implemented and synthetically tested. Stage 2/3 scheduling, storage-capacity enforcement, unusual-empty-dataset acknowledgment, load-duration warning/abort behavior, retention automation, client-data operation, and formal Stage 3 acceptance remain unverified.
+**Documentation Status:** The transactional loader, approved-handover checks, target schema validation, row-level audit references, critical post-load checks, code-version logging, reconciliation, duplicate-batch handling, transient database retries, caller-configured storage-capacity enforcement, and private per-attempt JSON logs are implemented and covered by unit tests. Stage 2/3 scheduling, unusual-empty-dataset acknowledgment, load-duration warning/abort behavior, retention automation, client-data operation, and formal Stage 3 acceptance remain unverified.
+
+## Rubric remediation checkpoint — 2026-12-13
+
+Stage 3 now requires an explicit owner-only `--log-dir`, at least one host-visible `--storage-check-path` for PostgreSQL data/WAL storage, and a positive `--minimum-free-bytes` value. Before connecting to PostgreSQL, it measures free space on the approved handover directory, every supplied target-storage path, and the private load-log directory. The threshold is enforced uniformly; the pipeline does not invent or approve the production reserve. Every attempt writes an owner-only JSON log (`0700` directory, `0600` file) with run/batch lineage, timestamps, code version, per-table count reconciliation, storage results, safe error code/message, and affected tables; the existing PostgreSQL audit remains authoritative for durable warehouse outcome and row-level references. Connection/preflight failures are therefore locally logged even when the database cannot be reached.
+
+The remediation was unit-tested only. The PostgreSQL E2E scripts now require `SMARTSTOCK_TEST_STORAGE_PATHS` and `SMARTSTOCK_TEST_MIN_FREE_BYTES`; no database-creating E2E was run during this pass because its documented disposable-database create/drop gate was not separately authorized. No production reserve, live client-data acceptance, or production operation is claimed.
 
 ## Implementation checkpoint — 2026-12-11
 
@@ -75,13 +81,13 @@ The target database is dedicated to the SmartStock Pipeline and is separate from
 | Load Technology | Python and PostgreSQL SQL |
 | Implemented Load Script | `python -m smartstock_pipeline.load_pipeline` |
 | Load Frequency | Operator-triggered for each approved cumulative Stage 2 package; the CLI is manually invoked |
-| Load Schedule | Once per each complete cumulative Stage 2 package marked `APPROVED`; a designated operator manually verifies the storage-capacity gate and invokes the loader. No calendar schedule or automated Stage 3 scheduler is configured. |
+| Load Schedule | Once per each complete cumulative Stage 2 package marked `APPROVED`; a designated operator supplies the host-visible PostgreSQL data/WAL paths, the owner-approved minimum-free-space reserve, and the private log directory. No calendar schedule or automated Stage 3 scheduler is configured. |
 | Load Method | Bulk loading using PostgreSQL COPY and SQL INSERT |
 | Write Strategy | Full snapshot refresh |
 | Expected Record Count | Based on the approved Transformation Stage metadata |
 | Operational Runtime Target | 30-minute target is a planning value only; duration warning/abort behavior is not implemented |
 
-The intended Stage 3 cadence is manual: run once for each approved complete cumulative Stage 2 package, after the operator records the required storage-capacity check. No fixed clock time, maintenance window, or automated Stage 3 schedule was provided; use an operations-authorized execution period if one is defined for the deployment. This is a package-triggered manual procedure, not evidence of a production schedule or acceptance.
+The intended Stage 3 cadence is manual: run once for each approved complete cumulative Stage 2 package. The loader enforces a caller-supplied free-space reserve but does not choose or approve that reserve. No fixed clock time, maintenance window, or automated Stage 3 schedule was provided; use an operations-authorized execution period if one is defined for the deployment. This is a package-triggered manual procedure, not evidence of a production schedule or acceptance.
 
 The transformed datasets are first loaded into temporary staging tables for validation before being written to the target tables. All target changes are performed within a single database transaction.
 
@@ -437,7 +443,7 @@ Pre-load validation ensures that the target database and approved transformed da
 | L-PRE-04 | Handover Status | Transformation metadata | Ensure only approved data is loaded | Handover status is APPROVED and batch lineage matches | Critical |
 | L-PRE-05 | Handover Completeness | Transformed CSV files | Prevent incomplete snapshot loading | All nine files are present, declared cumulative, and match their checksums | Critical |
 | L-PRE-06 | Input Record Count | CSV files and manifest | Detect missing or additional records | Actual record counts equal the approved transformation output counts | Critical |
-| L-PRE-07 | Available Storage | Target database data, WAL, and staging filesystems | Prevent storage-related failures | **Manual operator gate only:** before loading, record the measured free capacity for the PostgreSQL data, WAL, and staging filesystems; estimate peak space for input staging, the current target snapshot, replacement rows, WAL, and metadata; compare against the hosting owner’s approved reserve; do not load if measurement/estimate is unavailable or capacity is insufficient. The loader does not measure capacity, and no reserve threshold is currently approved. | Critical — manual / not enforced |
+| L-PRE-07 | Available Storage | Handover staging, supplied target data/WAL paths, and local load-log filesystem | Prevent storage-related failures before connecting to the target | Require at least one existing target `--storage-check-path` and a positive `--minimum-free-bytes`; measure free bytes on every checked path; each must meet the same caller-supplied reserve. The check report records filesystem role, available bytes, required bytes, and result without storing absolute paths. | Critical — enforced; reserve value remains operator-owned |
 | L-PRE-08 | Duplicate Batch and Snapshot Order Check | Committed-batch registry | Prevent duplicate loads and stale full-snapshot replacement | An identical committed batch/checksum is skipped; changed content under an existing batch ID is rejected; a distinct snapshot must advance both the source `created_at` and Stage 2 transformation `created_at` watermarks. Legacy committed batches without those timestamps fail closed until reviewed and resolved. | Critical |
 | L-PRE-09 | Key and Required Field Check | Staged datasets | Prevent duplicate keys and missing required values | Duplicate keys and required null values equal zero | Critical |
 | L-PRE-10 | Parent Record Check | Dimension, fact, and aggregate datasets | Prevent foreign key violations | All required foreign keys have corresponding dimension records | Critical |
@@ -453,9 +459,9 @@ Pre-load validation ensures that the target database and approved transformed da
 - A missing file must be treated as a critical failure.
 - A previously successful batch with an identical manifest checksum must be skipped instead of loaded again.
 - A distinct batch whose source snapshot timestamp does not advance the latest committed full-snapshot watermark must be rejected before target replacement; a legacy committed row without a watermark blocks later replacement until an operator reviews the migration.
-- The operator must record the L-PRE-07 capacity observations and estimate in the approved operational run record before loading; the loader does not enforce or persist this manual evidence. Do not use the previously mentioned 20% proposal as an approved limit.
+- L-PRE-07 fails closed when the caller omits target storage paths or a positive reserve, a path is unavailable/not a directory, free space cannot be measured, or any checked filesystem is below the reserve. The check is recorded in the private JSON attempt log and in `pipeline_audit.load_runs.validation_report` when the database connection is available. The deployment owner must supply an approved reserve; do not use the previously mentioned 20% proposal as an approved limit.
 
-Only batches that satisfy the implemented programmatic critical pre-load requirements and the separate manual L-PRE-07 operator gate may proceed. Because storage capacity is not enforced in code, record the measurement and approved reserve in the operational run record; do not interpret loader success as proof that storage was checked. The empty-dataset review requirement also remains unimplemented.
+Only batches that satisfy the implemented programmatic critical pre-load requirements, including L-PRE-07, may proceed. The code enforces only the explicit value supplied for that invocation; it does not establish that the value is adequate for production. The empty-dataset review requirement remains unimplemented.
 
 ## 5. Post-Load Validation and Reconciliation
 
@@ -530,7 +536,7 @@ If a non-critical warning occurs, the batch must be held for manual review befor
 
 No additional data cleaning or business transformation must be performed during the Load Stage. Identified issues must be reported to the appropriate stage for correction.
 
-**Actual Validation Results:** The loader's synthetic-only checks are described in the dated checkpoint above. On 2026-12-11, the PostgreSQL loader E2E verified timestamp-watermark migration, fail-closed legacy behavior, and newer-versus-older snapshot ordering with readback proving the newer warehouse state survived. The PostgreSQL Stage 1 E2E also passed the actual synthetic extraction output through Stage 2 and Stage 3 with all nine target counts reconciled. These runs are not client-data loads or complete Stage 3 acceptance; available storage remains a manual operator check and zero-row acknowledgment is not implemented.
+**Actual Validation Results:** The loader's synthetic-only checks are described in the dated checkpoints above. On 2026-12-11, the PostgreSQL loader E2E verified timestamp-watermark migration, fail-closed legacy behavior, and newer-versus-older snapshot ordering with readback proving the newer warehouse state survived. The PostgreSQL Stage 1 E2E also passed the actual synthetic extraction output through Stage 2 and Stage 3 with all nine target counts reconciled. Those are historical E2E results; this 2026-12-13 storage/log remediation was unit-tested only and the database-creating E2E scripts were not rerun. These runs are not client-data loads or complete Stage 3 acceptance; the production reserve remains unapproved and zero-row acknowledgment is not implemented.
 
 ## 6. Load Metadata and Log Specification
 
@@ -565,14 +571,14 @@ The following locations store load metadata and execution records in the current
 
 | Log Type | Storage Location |
 | --- | --- |
-| Execution Logs | Not implemented; database audit tables are the current record |
+| Per-attempt execution log | Explicit caller-supplied `--log-dir`; one JSON file per load-run ID, owner-only directory (`0700`) and file (`0600`) |
 | Load Run Metadata | `pipeline_audit.load_runs` |
 | Per-Table Load Metadata | `pipeline_audit.load_table_log` |
 | Committed Batch Registry | `pipeline_audit.committed_batches` |
 | Validation Results | JSONB `validation_report` in `pipeline_audit.load_runs` |
 | Rejected Record References | Value-free row references and reason codes in JSONB `validation_report`; raw rejected rows are not copied into audit storage |
 
-Successful batch metadata must be committed together with the target database changes. Failed execution logs must be recorded separately to preserve troubleshooting information after rollback.
+Successful database audit metadata is committed with the target snapshot. A restricted local `STARTED` record is written before preflight; each failed attempt is finalized locally even when PostgreSQL is unavailable, and the final record includes safe counts/error classification plus any available storage measurements. After a successful database commit, the local record is finalized; if that final mirror write fails, the committed database audit remains authoritative and the CLI result includes a warning.
 
 ### 6.3 Uses of Load Metadata and Logs
 
@@ -596,7 +602,7 @@ Load audit rows support monitoring and troubleshooting. Retention limits and cle
 
 | Record Type | Retention Period | Storage Location | Justification |
 | --- | --- | --- | --- |
-| Operational Load Logs | Policy pending | No separate file log | No scheduled retention cleanup is implemented. |
+| Operational Load Logs | Policy pending | Caller-supplied `--log-dir` | Files are private per-attempt JSON; no scheduled retention cleanup is implemented. |
 | Detailed Validation and Audit Logs | Policy pending | `pipeline_audit` schema | Retention and archival require owner-approved policy. |
 | Rejected Record References | Policy pending | JSONB `validation_report` in `pipeline_audit.load_runs` | Stores identifiers, source locators, codes, and timestamps only; no rejected cell values or row-quarantine files are retained. Access follows audit-schema grants. |
 | Committed Batch Registry | Until an approved retention policy exists | `pipeline_audit.committed_batches` | Prevents same-batch duplicate loads. |

@@ -1,18 +1,32 @@
+# Author: Kim Eduard Saludes (project owner; original suite tracked in Git history)
+# Additional test changes: Codie (AI assistant), 2026-12-13
+# Date: 2026-12-13
+# Test Suite: Stage 3 Load and Handover
+# Description: Validate handovers, staging checks, warehouse inserts, and audit safeguards.
+
 from __future__ import annotations
 
 import csv
 import hashlib
 import json
 import os
+import stat
 import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
+import smartstock_pipeline.load_pipeline as load_module
+from smartstock_pipeline.db import DatabaseConfig, DatabaseConnectionError
 from smartstock_pipeline.load_pipeline import (
-    DATASETS, REQUIRED_COLUMNS, LoadError, _code_version, _validate_snapshot_order, validate_handover,
+    DATASETS, REQUIRED_COLUMNS, LoadError, _assert_target_schema, _check_storage_capacity, _code_version,
+    _affected_tables, _change_counts, _duplicate_key_rejections, _failed_table_counts,
+    _insert_staged_dataset, _load_pipeline_attempt, _postload_checks, _safe_error_code,
+    _secure_load_log_dir, _transaction, _validate_rows, _validate_snapshot_order,
+    _write_load_log, validate_handover,
 )
 
 
@@ -97,6 +111,53 @@ class LoadHandoverTests(unittest.TestCase):
         self.assertEqual(counts["dim_order"], 0)
         self.assertEqual(len(digest), 64)
 
+    def test_target_schema_match_is_checked_with_mocked_catalog_rows(self) -> None:
+        class Cursor:
+            def __init__(self) -> None:
+                self.rows: list[tuple] = []
+
+            def execute(self, query: str, params: tuple | None = None) -> "Cursor":
+                if "information_schema.tables" in query:
+                    self.rows = [("warehouse", dataset.name) for dataset in DATASETS]
+                    return self
+                if params is None:
+                    raise AssertionError("Expected a target table name for catalog columns")
+                dataset = next(item for item in DATASETS if item.name == params[0])
+                definitions = {
+                    part.split(" ", 1)[0]: part.split(" ", 1)[1]
+                    for part in dataset.definition.split(", ")
+                }
+                definitions.update({"batch_id": "TEXT", "loaded_at": "TIMESTAMPTZ"})
+                type_rows = []
+                for column, definition in definitions.items():
+                    if definition == "INTEGER":
+                        info = ("integer", None, None, None)
+                    elif definition == "TEXT":
+                        info = ("text", None, None, None)
+                    elif definition == "DATE":
+                        info = ("date", None, None, None)
+                    elif definition == "TIMESTAMP":
+                        info = ("timestamp without time zone", None, None, None)
+                    elif definition == "TIMESTAMPTZ":
+                        info = ("timestamp with time zone", None, None, None)
+                    elif definition == "NUMERIC":
+                        info = ("numeric", None, None, None)
+                    elif definition.startswith("NUMERIC("):
+                        precision, scale = map(int, definition[8:-1].split(","))
+                        info = ("numeric", None, precision, scale)
+                    elif definition == "CHAR(7)":
+                        info = ("character", 7, None, None)
+                    else:
+                        raise AssertionError(f"Unexpected test schema type: {definition}")
+                    type_rows.append((column, *info))
+                self.rows = type_rows
+                return self
+
+            def fetchall(self) -> list[tuple]:
+                return self.rows
+
+        _assert_target_schema(cast(Any, Cursor()))
+
     def test_source_snapshot_timestamp_must_be_timezone_aware(self) -> None:
         self.manifest["source_snapshot_created_at"] = "2026-01-01T00:00:00"
         manifest_path = self.root / "manifest.json"
@@ -176,6 +237,247 @@ class LoadHandoverTests(unittest.TestCase):
         (self.root / "acceptance.json").write_text(json.dumps(acceptance))
         with self.assertRaisesRegex(LoadError, "exactly all nine"):
             validate_handover(self.root)
+
+    def test_storage_capacity_check_records_each_required_filesystem(self) -> None:
+        report = _check_storage_capacity(self.root, [self.root], 1)
+
+        self.assertEqual(report["check_id"], "L-PRE-07")
+        self.assertEqual(report["severity"], "CRITICAL")
+        self.assertEqual(report["result"], "PASS")
+        self.assertEqual(len(report["filesystems"]), 2)
+        self.assertTrue(all(item["available_bytes"] >= 1 for item in report["filesystems"]))
+
+    def test_storage_capacity_failure_is_critical(self) -> None:
+        with patch.object(load_module.shutil, "disk_usage", return_value=SimpleNamespace(free=0)):
+            with self.assertRaisesRegex(LoadError, "below the operator-approved reserve"):
+                _check_storage_capacity(self.root, [self.root], 1)
+
+    def test_private_load_log_directory_and_file_permissions(self) -> None:
+        directory = _secure_load_log_dir(self.root / "load-logs")
+        path = _write_load_log(directory, "LOAD-test", {"status": "STARTED"})
+
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["status"], "STARTED")
+
+    def test_failure_log_helpers_preserve_counts_without_copying_row_values(self) -> None:
+        class SqlStateFailure(Exception):
+            sqlstate = "23505"
+
+        context = {
+            "counts": {"fact_order_item": 3, "dim_product": 2},
+            "rows_written": {"dim_product": 1},
+            "report": [{
+                "rejected_records": [
+                    {"table_name": "fact_order_item", "source_record_number": 2, "record_key": {"order_item_id": 20}},
+                    {"table_name": "fact_order_item", "source_record_number": 2, "record_key": {"order_item_id": 20}},
+                ],
+            }],
+        }
+        summary = _failed_table_counts({
+            "fact_order_item": {"received": 3},
+            "dim_product": {"received": 2},
+        }, context)
+
+        self.assertEqual(_safe_error_code(SqlStateFailure()), "23505")
+        self.assertEqual(_safe_error_code(LoadError("sanitized")), "LoadError")
+        self.assertEqual(_affected_tables(context), ["fact_order_item"])
+        self.assertEqual(summary["fact_order_item"], {
+            "received": 3, "loaded": 0, "rejected": 1, "unprocessed": 2, "rolled_back": 0,
+        })
+        self.assertEqual(summary["dim_product"], {
+            "received": 2, "loaded": 0, "rejected": 0, "unprocessed": 1, "rolled_back": 1,
+        })
+        self.assertNotIn("record_key", repr(summary))
+
+    def test_existing_warehouse_rows_are_classified_as_insert_update_delete(self) -> None:
+        class Result:
+            def __init__(self, value: int) -> None:
+                self.value = value
+
+            def fetchone(self) -> tuple[int]:
+                return (self.value,)
+
+        class Cursor:
+            def __init__(self, values: list[int]) -> None:
+                self.values = iter(values)
+
+            def execute(self, *_args: object) -> Result:
+                return Result(next(self.values))
+
+        dataset = next(item for item in DATASETS if item.name == "dim_product")
+        existing = _change_counts(cast(Any, Cursor([1, 2, 1])), dataset, incoming=2)
+        new = _change_counts(cast(Any, Cursor([0, 0, 0])), dataset, incoming=2)
+
+        self.assertEqual(existing, {
+            "records_inserted": 1,
+            "records_updated": 1,
+            "records_deleted": 1,
+        })
+        self.assertEqual(new, {
+            "records_inserted": 2,
+            "records_updated": 0,
+            "records_deleted": 0,
+        })
+
+    def test_missing_required_stage_value_is_rejected_with_a_locator_only(self) -> None:
+        class Cursor:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.rows: list[tuple[int, int]] = []
+
+            def execute(self, *_args: object) -> "Cursor":
+                self.calls += 1
+                self.rows = [(2, 1)] if self.calls == 3 else []
+                return self
+
+            def fetchall(self) -> list[tuple[int, int]]:
+                return self.rows
+
+        rejected = _validate_rows(cast(Any, Cursor()), "LOAD-unit")
+
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["reason_code"], "REQUIRED_FIELD_NULL")
+        self.assertEqual(rejected[0]["record_key"], {"product_id": 1})
+        self.assertNotIn("value", rejected[0])
+
+    def test_duplicate_primary_key_is_rejected_with_a_locator_only(self) -> None:
+        class Cursor:
+            def execute(self, *_args: object) -> "Cursor":
+                return self
+
+            def fetchall(self) -> list[tuple[int, int, int]]:
+                return [(3, 1, 2)]
+
+        dataset = next(item for item in DATASETS if item.name == "dim_product")
+        rejected = _duplicate_key_rejections(cast(Any, Cursor()), dataset, "LOAD-duplicate")
+
+        self.assertEqual(len(rejected), 1)
+        self.assertEqual(rejected[0]["reason_code"], "DUPLICATE_PRIMARY_KEY")
+        self.assertEqual(rejected[0]["source_record_number"], 3)
+        self.assertEqual(rejected[0]["record_key"], {"product_id": 1})
+        self.assertEqual(rejected[0]["duplicate_occurrences"], 2)
+        self.assertNotIn("value", rejected[0])
+
+    def test_orphan_foreign_key_is_rejected_without_exposing_row_values(self) -> None:
+        class Cursor:
+            def __init__(self) -> None:
+                self.rows: list[tuple[int, int]] = []
+
+            def execute(self, query: Any, *_args: object) -> "Cursor":
+                text = query.as_string(None) if hasattr(query, "as_string") else str(query)
+                self.rows = (
+                    [(4, 20)]
+                    if "LEFT JOIN" in text and '"stage_dim_order"' in text
+                    else []
+                )
+                return self
+
+            def fetchall(self) -> list[tuple[int, int]]:
+                return self.rows
+
+        rejected = _validate_rows(cast(Any, Cursor()), "LOAD-orphan")
+        orphans = [item for item in rejected if item["reason_code"] == "ORPHAN_FOREIGN_KEY"]
+
+        self.assertEqual(len(orphans), 1)
+        self.assertEqual(orphans[0]["table_name"], "fact_order_item")
+        self.assertEqual(orphans[0]["field"], "order_id")
+        self.assertEqual(orphans[0]["source_record_number"], 4)
+        self.assertEqual(orphans[0]["record_key"], {"order_item_id": 20})
+        self.assertNotIn("value", orphans[0])
+
+    def test_valid_staging_rows_pass_all_preinsert_integrity_checks(self) -> None:
+        class Cursor:
+            rowcount = 1
+
+            def execute(self, *_args: object) -> "Cursor":
+                return self
+
+            def fetchall(self) -> list[tuple]:
+                return []
+
+        cursor = Cursor()
+        rejected = _validate_rows(cast(Any, cursor), "LOAD-valid")
+        dataset = next(item for item in DATASETS if item.name == "dim_product")
+        inserted = _insert_staged_dataset(cast(Any, cursor), dataset, "BATCH-valid")
+
+        self.assertEqual(rejected, [])
+        self.assertEqual(inserted, 1)
+
+    def test_postload_validation_passes_all_six_critical_checks(self) -> None:
+        class Cursor:
+            def execute(self, *_args: object) -> "Cursor":
+                return self
+
+            def fetchone(self) -> tuple[int]:
+                return (0,)
+
+        counts = {dataset.name: 0 for dataset in DATASETS}
+        checks = _postload_checks(cast(Any, Cursor()), counts)
+
+        self.assertEqual([item["check_id"] for item in checks], [
+            "L-POST-01", "L-POST-02", "L-POST-03", "L-POST-04", "L-POST-05", "L-POST-06",
+        ])
+        self.assertTrue(all(item["result"] == "PASS" for item in checks))
+
+    def test_warehouse_insert_uses_parameterized_batch_and_reports_inserted_rows(self) -> None:
+        cursor = MagicMock()
+        cursor.rowcount = 1
+        dataset = next(item for item in DATASETS if item.name == "dim_product")
+
+        inserted = _insert_staged_dataset(cursor, dataset, "BATCH-unit")
+        query, params = cursor.execute.call_args.args
+
+        self.assertEqual(inserted, 1)
+        self.assertIn('INSERT INTO warehouse."dim_product"', query.as_string(None))
+        self.assertEqual(params, ("BATCH-unit",))
+
+    def test_database_connection_failure_occurs_before_any_warehouse_insert(self) -> None:
+        with (
+            patch.object(load_module, "connect", side_effect=DatabaseConnectionError("synthetic unavailable")) as connect,
+            patch.object(load_module, "_insert_staged_dataset") as insert,
+        ):
+            with self.assertRaises(DatabaseConnectionError):
+                _load_pipeline_attempt(
+                    self.root,
+                    config=DatabaseConfig("127.0.0.1", 15432, "test", "loader", "unused"),
+                )
+
+        connect.assert_called_once()
+        insert.assert_not_called()
+
+    def test_insertion_failure_triggers_transaction_rollback(self) -> None:
+        class FakeConnection:
+            rolled_back = False
+
+            class Transaction:
+                def __init__(self, owner: "FakeConnection") -> None:
+                    self.owner = owner
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, exc_type, _exc, _traceback):
+                    self.owner.rolled_back = exc_type is not None
+                    return False
+
+            def transaction(self) -> "FakeConnection.Transaction":
+                return self.Transaction(self)
+
+        connection = FakeConnection()
+        dataset = next(item for item in DATASETS if item.name == "dim_product")
+
+        class FailingCursor:
+            rowcount = 0
+
+            def execute(self, *_args: object) -> None:
+                raise RuntimeError("synthetic insert failure")
+
+        with self.assertRaisesRegex(RuntimeError, "synthetic insert failure"):
+            with _transaction(cast(Any, connection)):
+                _insert_staged_dataset(cast(Any, FailingCursor()), dataset, "BATCH-unit")
+
+        self.assertTrue(connection.rolled_back)
 
 
 if __name__ == "__main__":

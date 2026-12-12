@@ -1,3 +1,9 @@
+# Author: Kim Eduard Saludes (project owner; original suite tracked in Git history)
+# Additional test changes: Codie (AI assistant), 2026-12-13
+# Date: 2026-12-13
+# Test Suite: Stage 2 Transformation
+# Description: Check profiling, mappings, quarantines, aggregation, and quality gates.
+
 import csv
 import hashlib
 import json
@@ -141,10 +147,23 @@ class TransformUnitTests(unittest.TestCase):
         checks = {item["check_id"]: item for item in _validate_outputs(outputs, stats)}
         self.assertEqual(checks["V-10"]["result"], "FAIL")
 
+    def test_blank_required_product_name_is_quarantined_not_fabricated(self):
+        self.state["products_materials"]["1"]["product_name"] = "   "
+
+        outputs, stats, quarantine = _transform(self.state, self.config)
+
+        self.assertEqual(outputs["dim_product"], [])
+        self.assertEqual(stats["records_rejected"]["products_materials"], 1)
+        self.assertTrue(any(row["rule_id"] == "C-02" for row in quarantine))
+        self.assertNotIn("Unknown product", repr(outputs))
+
     def test_transform_outputs_and_reconciles_business_metrics(self):
         outputs, stats, quarantine = _transform(self.state, self.config)
         self.assertEqual(len(quarantine), 0)
         self.assertEqual(outputs["dim_product"][0]["product_name"], "Clear Glass")
+        self.assertEqual(outputs["dim_product"][0]["category"], "glass")
+        self.assertEqual(outputs["dim_product"][0]["product_status"], "active")
+        self.assertEqual(outputs["dim_order"][0]["order_status"], "DELIVERED")
         self.assertEqual(outputs["fact_order_item"][0]["line_amount"].as_tuple().exponent, -2)
         self.assertEqual(outputs["agg_monthly_order_sales"][0]["order_count"], 1)
         self.assertEqual(outputs["agg_monthly_order_sales"][0]["sales_amount"].__str__(), "20.125")
@@ -171,6 +190,16 @@ class TransformUnitTests(unittest.TestCase):
         self.assertEqual(checks["V-09"]["result"], "PASS")
         self.assertEqual(checks["V-11"]["result"], "FAIL")
         self.assertEqual(checks["V-11"]["discrepancy_count"], 1)
+
+        duplicate_outputs = {
+            name: [dict(row) for row in rows]
+            for name, rows in outputs.items()
+        }
+        duplicate_outputs["fact_order_item"].append(dict(duplicate_outputs["fact_order_item"][0]))
+        duplicate_checks = {
+            item["check_id"]: item for item in _validate_outputs(duplicate_outputs, stats)
+        }
+        self.assertEqual(duplicate_checks["V-02:fact_order_item"]["result"], "FAIL")
 
         outputs["fact_order_item"][0]["product_id"] = 999
         outputs["agg_monthly_product_demand"][0]["quantity_sold"] = "2"

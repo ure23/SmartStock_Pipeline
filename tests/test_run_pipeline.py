@@ -1,3 +1,9 @@
+# Author: Kim Eduard Saludes (project owner; original suite tracked in Git history)
+# Additional test changes: Codie (AI assistant), 2026-12-13
+# Date: 2026-12-13
+# Test Suite: Stage 1 Pipeline
+# Description: Verify orchestration, acceptance gates, and safe watermark advancement.
+
 from __future__ import annotations
 
 import json

@@ -1,3 +1,9 @@
+# Author: Kim Eduard Saludes (project owner; original suite tracked in Git history)
+# Additional test changes: Codie (AI assistant), 2026-12-13
+# Date: 2026-12-13
+# Test Suite: Incremental Pipeline
+# Description: Verify hash-based change detection and incremental row accounting.
+
 from __future__ import annotations
 
 import unittest

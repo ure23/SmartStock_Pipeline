@@ -143,6 +143,17 @@ def _assert_batch(
 
 def main() -> None:
     app_base, admin_password = _load_settings(ENV_FILE)
+    raw_storage_paths = os.environ.get("SMARTSTOCK_TEST_STORAGE_PATHS", "")
+    storage_check_paths = [Path(item) for item in raw_storage_paths.split(os.pathsep) if item]
+    try:
+        minimum_free_bytes = int(os.environ.get("SMARTSTOCK_TEST_MIN_FREE_BYTES", "0"))
+    except ValueError as exc:
+        raise RuntimeError("SMARTSTOCK_TEST_MIN_FREE_BYTES must be a positive integer") from exc
+    if not storage_check_paths or minimum_free_bytes <= 0:
+        raise RuntimeError(
+            "Set SMARTSTOCK_TEST_STORAGE_PATHS and a positive SMARTSTOCK_TEST_MIN_FREE_BYTES "
+            "for the disposable PostgreSQL target filesystem"
+        )
     database_name = DATABASE_PREFIX + uuid.uuid4().hex[:12]
     app_config = DatabaseConfig(
         app_base.host,
@@ -233,7 +244,13 @@ def main() -> None:
         with connect(app_config) as database:
             schema_sql = (ROOT / "db" / "warehouse_schema.sql").read_text(encoding="utf-8")
             database.execute(cast(Any, schema_sql), prepare=False)
-        stage3_result = load_pipeline(stage2_output, config=app_config)
+        stage3_result = load_pipeline(
+            stage2_output,
+            config=app_config,
+            storage_check_paths=storage_check_paths,
+            minimum_free_bytes=minimum_free_bytes,
+            log_dir=output_root / "stage3-load-logs",
+        )
         assert stage3_result["status"] == "SUCCESS"
         assert stage3_result["records_loaded"] == expected_warehouse_counts
         with connect(app_config) as database:

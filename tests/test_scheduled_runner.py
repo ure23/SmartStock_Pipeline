@@ -34,7 +34,7 @@ class ScheduledRunnerTests(unittest.TestCase):
         os.chmod(path, 0o600)
 
     def test_env_loader_accepts_owner_only_file_and_ignores_admin_secret(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/root/tmp") as temp:
+        with tempfile.TemporaryDirectory() as temp:
             env_file = Path(temp) / ".env"
             self._write_env(env_file)
             previous = {key: os.environ.get(key) for key in (
@@ -55,7 +55,7 @@ class ScheduledRunnerTests(unittest.TestCase):
                         os.environ[key] = value
 
     def test_env_loader_rejects_group_or_world_readable_file(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/root/tmp") as temp:
+        with tempfile.TemporaryDirectory() as temp:
             env_file = Path(temp) / ".env"
             self._write_env(env_file)
             os.chmod(env_file, 0o644)
@@ -63,7 +63,7 @@ class ScheduledRunnerTests(unittest.TestCase):
                 _load_database_environment(env_file)
 
     def test_scheduled_run_uses_private_batch_directory_and_incremental_runner(self) -> None:
-        with tempfile.TemporaryDirectory(dir="/root/tmp") as temp:
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp) / "private" / "handover"
             env_file = Path(temp) / ".env"
             self._write_env(env_file)

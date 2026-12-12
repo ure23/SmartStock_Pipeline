@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
 import psycopg
 
@@ -40,6 +40,11 @@ class LoadRetryTests(unittest.TestCase):
             minimum_free_bytes=minimum_free_bytes,
             log_dir=self.root / "logs",
         )
+
+    def mock_sleep(self):
+        sleep = Mock()
+        clock = SimpleNamespace(monotonic=self.module.time.monotonic, sleep=sleep)
+        return patch.object(self.module, "time", clock), sleep
 
     def mock_handover_validation(self):
         return patch.object(
@@ -95,13 +100,14 @@ class LoadRetryTests(unittest.TestCase):
 
     def test_retries_transient_lock_sqlstate(self) -> None:
         result = {"status": "SUCCESS"}
+        sleep_patch, sleep = self.mock_sleep()
         with (
             patch.object(
                 self.module,
                 "_load_pipeline_attempt",
                 side_effect=[psycopg.errors.DeadlockDetected("synthetic lock failure"), result],
             ) as attempt,
-            patch.object(self.module.time, "sleep") as sleep,
+            sleep_patch,
         ):
             with self.mock_handover_validation():
                 actual = self.call_loader()

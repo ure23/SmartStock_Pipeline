@@ -1,3 +1,9 @@
+# Author: Kim Eduard Saludes (project owner; original suite tracked in Git history)
+# Additional test changes: Codie (AI assistant), 2026-12-13
+# Date: 2026-12-13
+# Test Suite: Source and Output Contract Validation
+# Description: Check schema, CSV types, constraints, and safe validation messages.
+
 from __future__ import annotations
 
 import csv
@@ -185,6 +191,18 @@ class ContractValidationTests(unittest.TestCase):
         _, errors = validate_csv(self.paths[table], table)
 
         self.assertTrue(any("invalid integer value in inventory_id" in error for error in errors))
+
+    def test_date_text_in_an_integer_primary_key_is_rejected_without_echoing_it(self) -> None:
+        cases = (
+            ("products_materials", ("2026-01-15", "Glass", "Category", "1.00", "2", "active", "2026-01-15 12:00:00"), "product_id"),
+            ("orders", ("2026-01-15", "2", "2026-01-15", "open", "4.00"), "order_id"),
+        )
+        for table, row, key in cases:
+            with self.subTest(table=table):
+                self.write_csv(table, CONTRACTS[table].headers, [row])
+                _, errors = validate_csv(self.paths[table], table)
+                self.assertTrue(any(f"invalid integer value in {key}" in error for error in errors))
+                self.assertNotIn("2026-01-15", " ".join(errors))
 
     def test_foreign_key_rows_must_resolve_without_exposing_identifier_values(self) -> None:
         self.write_csv(

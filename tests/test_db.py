@@ -1,3 +1,9 @@
+# Author: Kim Eduard Saludes (project owner; original suite tracked in Git history)
+# Additional test changes: Codie (AI assistant), 2026-12-13
+# Date: 2026-12-13
+# Test Suite: Database Configuration
+# Description: Test safe configuration parsing and database connection errors.
+
 from __future__ import annotations
 
 import os

@@ -1,0 +1,251 @@
+{
+  "available": true,
+  "datasets": {
+    "agg_annual_stock_in": {
+      "columns": [
+        "movement_year",
+        "product_id",
+        "quantity_in"
+      ],
+      "file": "agg_annual_stock_in.csv",
+      "record_count": 20,
+      "sha256": "8a54a10dfb607da528fd5b36e13efe7f4f5450ded17aa32df33752a5c4ef54c2"
+    },
+    "agg_monthly_order_sales": {
+      "columns": [
+        "order_month",
+        "order_count",
+        "sales_amount"
+      ],
+      "file": "agg_monthly_order_sales.csv",
+      "record_count": 20,
+      "sha256": "2df98443bf9572fb4da56af2f9eea9e6af37244a2874f6929724ab860f98e327"
+    },
+    "agg_monthly_product_demand": {
+      "columns": [
+        "order_month",
+        "product_id",
+        "quantity_sold",
+        "movement_class"
+      ],
+      "file": "agg_monthly_product_demand.csv",
+      "record_count": 20,
+      "sha256": "0fcf8299d419f3c37d707d04e6306c59ac17ac254ae1b6960c912d778d26c068"
+    },
+    "agg_monthly_product_movement": {
+      "columns": [
+        "movement_month",
+        "product_id",
+        "quantity_in",
+        "quantity_out"
+      ],
+      "file": "agg_monthly_product_movement.csv",
+      "record_count": 20,
+      "sha256": "5c7742ef3e43af99f589a29f0324971d670b4a42ac7dace5683fd2494ede0705"
+    },
+    "dim_order": {
+      "columns": [
+        "order_id",
+        "customer_id",
+        "order_date",
+        "order_status",
+        "reported_total_amount"
+      ],
+      "file": "dim_order.csv",
+      "record_count": 20,
+      "sha256": "2d573cad9fc1f4959076b560b07fd49504a3cec73929ea853d9620f209a96ecc"
+    },
+    "dim_product": {
+      "columns": [
+        "product_id",
+        "product_name",
+        "category",
+        "unit_price",
+        "reorder_level",
+        "product_status",
+        "updated_at"
+      ],
+      "file": "dim_product.csv",
+      "record_count": 20,
+      "sha256": "41aac85ab684a43ce2a4aac6573416ff03bec766eb24ceb54fe346f87e23634a"
+    },
+    "fact_inventory_snapshot": {
+      "columns": [
+        "inventory_id",
+        "product_id",
+        "quantity_on_hand",
+        "reorder_level",
+        "last_updated",
+        "stock_level"
+      ],
+      "file": "fact_inventory_snapshot.csv",
+      "record_count": 20,
+      "sha256": "cc407a37ee137e427d9a7cd508c4ccd844b402fd6e98dd97a1320ae4e0fba0c3"
+    },
+    "fact_order_item": {
+      "columns": [
+        "order_item_id",
+        "order_id",
+        "product_id",
+        "order_date",
+        "order_status",
+        "quantity",
+        "unit_price",
+        "line_amount"
+      ],
+      "file": "fact_order_item.csv",
+      "record_count": 20,
+      "sha256": "64cb18dfa8eee49175fea9388fec195fbf3031fb7b9927261e9f9781ccb461d3"
+    },
+    "fact_stock_movement": {
+      "columns": [
+        "movement_id",
+        "product_id",
+        "movement_date",
+        "movement_month",
+        "movement_year",
+        "movement_direction",
+        "quantity",
+        "reference_id"
+      ],
+      "file": "fact_stock_movement.csv",
+      "record_count": 20,
+      "sha256": "d407e25d0cfdbc0f436e9acc1e9c9040822684851347a293f553f426404c15b3"
+    }
+  },
+  "output_directory": "/root/.hermes/profiles/codie/cache/scratch/smartstock-etl-sample-datasets-20261213-v2/success/stage2_dashboard_import_rerun",
+  "output_manifest": {
+    "agg_annual_stock_in.csv": {
+      "columns": [
+        "movement_year",
+        "product_id",
+        "quantity_in"
+      ],
+      "rows": 20,
+      "sha256": "8a54a10dfb607da528fd5b36e13efe7f4f5450ded17aa32df33752a5c4ef54c2"
+    },
+    "agg_monthly_order_sales.csv": {
+      "columns": [
+        "order_month",
+        "order_count",
+        "sales_amount"
+      ],
+      "rows": 20,
+      "sha256": "2df98443bf9572fb4da56af2f9eea9e6af37244a2874f6929724ab860f98e327"
+    },
+    "agg_monthly_product_demand.csv": {
+      "columns": [
+        "order_month",
+        "product_id",
+        "quantity_sold",
+        "movement_class"
+      ],
+      "rows": 20,
+      "sha256": "0fcf8299d419f3c37d707d04e6306c59ac17ac254ae1b6960c912d778d26c068"
+    },
+    "agg_monthly_product_movement.csv": {
+      "columns": [
+        "movement_month",
+        "product_id",
+        "quantity_in",
+        "quantity_out"
+      ],
+      "rows": 20,
+      "sha256": "5c7742ef3e43af99f589a29f0324971d670b4a42ac7dace5683fd2494ede0705"
+    },
+    "dim_order.csv": {
+      "columns": [
+        "order_id",
+        "customer_id",
+        "order_date",
+        "order_status",
+        "reported_total_amount"
+      ],
+      "rows": 20,
+      "sha256": "2d573cad9fc1f4959076b560b07fd49504a3cec73929ea853d9620f209a96ecc"
+    },
+    "dim_product.csv": {
+      "columns": [
+        "product_id",
+        "product_name",
+        "category",
+        "unit_price",
+        "reorder_level",
+        "product_status",
+        "updated_at"
+      ],
+      "rows": 20,
+      "sha256": "41aac85ab684a43ce2a4aac6573416ff03bec766eb24ceb54fe346f87e23634a"
+    },
+    "exclusion_audit.json": {
+      "columns": [],
+      "rows": 0,
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+    },
+    "fact_inventory_snapshot.csv": {
+      "columns": [
+        "inventory_id",
+        "product_id",
+        "quantity_on_hand",
+        "reorder_level",
+        "last_updated",
+        "stock_level"
+      ],
+      "rows": 20,
+      "sha256": "cc407a37ee137e427d9a7cd508c4ccd844b402fd6e98dd97a1320ae4e0fba0c3"
+    },
+    "fact_order_item.csv": {
+      "columns": [
+        "order_item_id",
+        "order_id",
+        "product_id",
+        "order_date",
+        "order_status",
+        "quantity",
+        "unit_price",
+        "line_amount"
+      ],
+      "rows": 20,
+      "sha256": "64cb18dfa8eee49175fea9388fec195fbf3031fb7b9927261e9f9781ccb461d3"
+    },
+    "fact_stock_movement.csv": {
+      "columns": [
+        "movement_id",
+        "product_id",
+        "movement_date",
+        "movement_month",
+        "movement_year",
+        "movement_direction",
+        "quantity",
+        "reference_id"
+      ],
+      "rows": 20,
+      "sha256": "d407e25d0cfdbc0f436e9acc1e9c9040822684851347a293f553f426404c15b3"
+    },
+    "profile_report.json": {
+      "columns": [],
+      "rows": 100,
+      "sha256": "1c67954f3a527b8c0c29e2e52abf059277aba00befc9336e907baa6f3e8068a3"
+    },
+    "quarantine.csv": {
+      "columns": [
+        "run_id",
+        "parent_run_id",
+        "batch_id",
+        "rejected_at",
+        "table_name",
+        "source_record_id",
+        "rule_id",
+        "rejection_reason"
+      ],
+      "rows": 0,
+      "sha256": "2c5f702b7541d523af36d735fe16f3792e2ba144ba69179a2637a25725489bae"
+    },
+    "validation_report.json": {
+      "columns": [],
+      "rows": 32,
+      "sha256": "9f907b034c28c84f968bd37f3239e7f18b7246302b72f6474a7e440cb540b0fe"
+    }
+  },
+  "stage2_acceptance_status": "APPROVED"
+}

@@ -1,0 +1,762 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="A local browser dashboard for inspecting SmartStock Pipeline Stage 2 CSV outputs.">
+  <title>SmartStock Pipeline · Snapshot Dashboard</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --navy: #10243b;
+      --navy-2: #183650;
+      --ink: #172b3f;
+      --muted: #647383;
+      --paper: #f3f6f8;
+      --white: #fff;
+      --line: #d9e1e8;
+      --teal: #087f83;
+      --teal-soft: #e2f3f1;
+      --violet: #6957c8;
+      --violet-soft: #eeeaff;
+      --amber: #a65e08;
+      --amber-soft: #fff2dd;
+      --red: #a83a42;
+      --red-soft: #fff0f0;
+      --green: #31734c;
+      --green-soft: #e9f5ec;
+      --shadow: 0 8px 28px rgba(16,36,59,.06);
+      --sans: "Aptos", "Trebuchet MS", Arial, sans-serif;
+      --mono: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; min-width: 320px; background: var(--paper); color: var(--ink); font-family: var(--sans); }
+    button, input, select { font: inherit; }
+    button { cursor: pointer; }
+    .shell { min-height: 100vh; display: grid; grid-template-columns: 244px minmax(0,1fr); }
+    .rail { position: sticky; top: 0; height: 100vh; padding: 24px 16px 18px; display: flex; flex-direction: column; background: var(--navy); color: #f2f6f9; }
+    .brand { display: flex; align-items: center; gap: 12px; padding: 4px 10px 28px; }
+    .brand-mark { width: 38px; height: 38px; display: grid; place-items: center; border: 1px solid #5e8091; border-radius: 10px; color: #b9e3dc; font: 700 13px var(--mono); letter-spacing: -.08em; }
+    .brand-name { font-weight: 750; font-size: 14px; letter-spacing: .01em; }
+    .brand-name small { display: block; margin-top: 3px; color: #a9bdcc; font-size: 10px; letter-spacing: .16em; text-transform: uppercase; }
+    .rail-label { padding: 8px 12px; color: #91a6b6; font-size: 10px; font-weight: 800; letter-spacing: .15em; text-transform: uppercase; }
+    .nav { display: grid; gap: 5px; }
+    .nav-btn { width: 100%; border: 0; border-radius: 8px; background: transparent; color: #c3d0da; text-align: left; padding: 11px 12px; display: flex; align-items: center; gap: 11px; font-size: 13px; }
+    .nav-btn:hover, .nav-btn:focus-visible { outline: 2px solid #668293; outline-offset: 1px; background: #1b3a52; color: white; }
+    .nav-btn[aria-current="page"] { background: #24465c; color: white; box-shadow: inset 3px 0 0 #70c3b4; }
+    .nav-glyph { width: 19px; text-align: center; color: #9dcac2; font: 700 12px var(--mono); }
+    .rail-bottom { margin-top: auto; padding: 14px 10px 2px; border-top: 1px solid #345066; color: #a9bdcc; font-size: 11px; line-height: 1.5; }
+    .rail-bottom strong { display: block; color: #e8eef3; font-size: 11px; margin-bottom: 4px; }
+    .main { min-width: 0; }
+    .topbar { height: 64px; border-bottom: 1px solid var(--line); background: rgba(255,255,255,.78); padding: 0 clamp(18px,3vw,42px); display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+    .crumb { color: var(--muted); font-size: 12px; }
+    .crumb b { color: var(--ink); font-weight: 700; }
+    .top-actions { display: flex; align-items: center; gap: 9px; }
+    .status-pill { display: inline-flex; align-items: center; gap: 7px; min-height: 28px; padding: 5px 10px; border: 1px solid var(--line); border-radius: 999px; background: white; color: var(--muted); font-size: 11px; font-weight: 700; white-space: nowrap; }
+    .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #8794a0; }
+    .status-pill.good .status-dot { background: var(--green); }
+    .status-pill.warn .status-dot { background: #ca8019; }
+    .status-pill.bad .status-dot { background: var(--red); }
+    .btn { min-height: 36px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 8px 13px; border: 1px solid var(--line); border-radius: 8px; background: white; color: var(--ink); font-size: 12px; font-weight: 750; }
+    .btn:hover, .btn:focus-visible { outline: 2px solid #78aaa7; outline-offset: 2px; }
+    .btn.primary { border-color: var(--teal); background: var(--teal); color: white; }
+    .btn.primary:hover { background: #066c70; }
+    .btn:disabled { cursor: not-allowed; opacity: .48; }
+    .content { max-width: 1580px; margin: 0 auto; padding: 30px clamp(18px,3vw,42px) 42px; }
+    .view { display: none; }
+    .view.active { display: block; }
+    .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px; margin-bottom: 22px; }
+    .page-head .tag { min-width: 0; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .eyebrow { color: var(--teal); font-size: 10px; font-weight: 850; letter-spacing: .16em; text-transform: uppercase; }
+    h1 { margin: 7px 0 7px; color: var(--navy); font-size: clamp(25px,3vw,34px); line-height: 1.1; letter-spacing: -.035em; }
+    h2 { margin: 0; color: var(--navy); font-size: 15px; letter-spacing: -.01em; }
+    h3 { margin: 0; font-size: 13px; }
+    p { margin: 0; }
+    .lead { max-width: 740px; color: var(--muted); font-size: 13px; line-height: 1.55; }
+    .section-label { margin: 24px 0 10px; color: var(--muted); font-size: 10px; font-weight: 850; letter-spacing: .13em; text-transform: uppercase; }
+    .pipeline-strip { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); border: 1px solid var(--line); border-radius: 11px; background: white; overflow: hidden; box-shadow: var(--shadow); }
+    .pipeline-step { min-width: 0; position: relative; padding: 13px 16px 12px; border-right: 1px solid var(--line); }
+    .pipeline-step:last-child { border-right: 0; }
+    .step-title { display: flex; align-items: center; gap: 8px; color: var(--navy); font-size: 12px; font-weight: 800; }
+    .step-number { width: 20px; height: 20px; display: grid; place-items: center; border: 1px solid #cbd6df; border-radius: 6px; color: var(--teal); font: 700 10px var(--mono); }
+    .step-note { margin: 6px 0 0 28px; color: var(--muted); font-size: 10px; line-height: 1.4; overflow-wrap: anywhere; }
+    .kpi-grid { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 11px; }
+    .kpi { min-width: 0; padding: 15px 16px; border: 1px solid var(--line); border-radius: 10px; background: white; box-shadow: var(--shadow); }
+    .kpi-label { color: var(--muted); font-size: 11px; font-weight: 700; }
+    .kpi-value { margin-top: 8px; color: var(--navy); font: 650 24px/1 var(--mono); letter-spacing: -.06em; }
+    .kpi-foot { margin-top: 7px; color: #85919c; font-size: 10px; line-height: 1.4; }
+    .dashboard-grid { display: grid; grid-template-columns: minmax(0,1.5fr) minmax(280px,.9fr); gap: 12px; align-items: stretch; }
+    .panel { min-width: 0; border: 1px solid var(--line); border-radius: 10px; background: white; box-shadow: var(--shadow); }
+    .panel-head { min-height: 53px; padding: 13px 16px; border-bottom: 1px solid #e8edf1; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+    .panel-head small { color: var(--muted); font-size: 10px; }
+    .panel-body { padding: 14px 16px 16px; }
+    .chart-wrap { min-height: 230px; display: flex; align-items: center; justify-content: center; }
+    .chart-wrap svg { display: block; width: 100%; height: auto; max-height: 240px; overflow: visible; }
+    .empty-state { min-height: 140px; display: grid; place-content: center; justify-items: center; gap: 7px; padding: 20px; color: var(--muted); text-align: center; }
+    .empty-mark { width: 33px; height: 33px; display: grid; place-items: center; border: 1px solid #cbd8df; border-radius: 9px; color: #6c8a95; font: 700 11px var(--mono); }
+    .empty-state strong { color: var(--ink); font-size: 12px; }
+    .empty-state span { max-width: 310px; font-size: 11px; line-height: 1.45; }
+    .status-list { display: grid; gap: 12px; }
+    .status-row { display: grid; grid-template-columns: minmax(85px,.8fr) 1.6fr auto; align-items: center; gap: 9px; font-size: 11px; }
+    .status-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+    .bar-track { height: 7px; border-radius: 6px; background: #eef2f5; overflow: hidden; }
+    .bar-fill { height: 100%; border-radius: inherit; background: var(--violet); }
+    .status-count { color: var(--ink); font: 700 11px var(--mono); }
+    .subtle-note { margin-top: 12px; color: #7e8a95; font-size: 10px; line-height: 1.45; }
+    .filter-row { display: flex; flex-wrap: wrap; align-items: center; gap: 9px; }
+    .select, .search { min-height: 34px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 7px; background: white; color: var(--ink); font-size: 11px; }
+    .select:focus, .search:focus { outline: 2px solid #78aaa7; outline-offset: 1px; }
+    .search { width: min(250px,100%); }
+    .table-panel { margin-top: 13px; }
+    .table-scroll { max-height: 420px; overflow: auto; border-radius: 0 0 10px 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 11px; white-space: nowrap; }
+    th { position: sticky; top: 0; z-index: 1; padding: 10px 12px; background: #f4f7f9; color: #5a6a79; text-align: left; font-size: 10px; font-weight: 800; }
+    td { max-width: 260px; overflow: hidden; text-overflow: ellipsis; padding: 9px 12px; border-top: 1px solid #eef1f4; color: #34485b; }
+    tr:hover td { background: #fafcfd; }
+    .count-note { color: var(--muted); font-size: 10px; }
+    .load-grid { display: grid; grid-template-columns: minmax(0,1.15fr) minmax(300px,.85fr); gap: 14px; align-items: start; }
+    .drop-panel { border: 1px dashed #9eb2be; border-radius: 11px; background: white; padding: 20px; }
+    .drop-panel.dragging { border-color: var(--teal); background: #f2fbf9; }
+    .drop-actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 14px; }
+    .hidden-input { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+    .file-grid { margin-top: 16px; border: 1px solid var(--line); border-radius: 9px; overflow: hidden; background: white; }
+    .file-row { display: grid; grid-template-columns: minmax(130px,1.4fr) .7fr .6fr; gap: 8px; padding: 9px 12px; border-top: 1px solid #edf1f4; align-items: center; font-size: 10px; }
+    .file-row:first-child { border-top: 0; }
+    .file-row.header { background: #f4f7f9; color: var(--muted); font-weight: 800; }
+    .file-name { min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); color: var(--ink); }
+    .file-state { color: var(--muted); }
+    .file-state.ok { color: var(--green); font-weight: 750; }
+    .file-state.fail { color: var(--red); font-weight: 750; }
+    .file-summary { margin-top: 12px; padding: 11px 12px; border-radius: 8px; background: #f2f5f7; color: var(--muted); font-size: 11px; line-height: 1.5; }
+    .file-summary.good { background: var(--green-soft); color: #2b6644; }
+    .file-summary.warn { background: var(--amber-soft); color: #85500d; }
+    .file-summary.bad { background: var(--red-soft); color: #8f3039; }
+    .load-actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 12px; }
+    .integrity-list { display: grid; gap: 0; }
+    .integrity-row { display: grid; grid-template-columns: 20px minmax(0,1fr); gap: 9px; padding: 10px 0; border-bottom: 1px solid #edf1f4; }
+    .integrity-row:last-child { border-bottom: 0; }
+    .integrity-mark { color: var(--teal); font: 700 12px var(--mono); }
+    .integrity-row strong { display: block; color: var(--ink); font-size: 11px; }
+    .integrity-row span { display: block; margin-top: 3px; color: var(--muted); font-size: 10px; line-height: 1.45; }
+    .notice { margin-top: 14px; padding: 12px 14px; border: 1px solid #d7e3e7; border-radius: 8px; background: #f4faf9; color: #46616b; font-size: 11px; line-height: 1.55; }
+    .footnote { margin-top: 19px; padding-top: 14px; border-top: 1px solid var(--line); color: #7b8792; font-size: 10px; line-height: 1.55; }
+    .mono { font-family: var(--mono); }
+    .tag { display: inline-flex; align-items: center; padding: 4px 7px; border-radius: 5px; background: #f1f4f6; color: #4f6171; font: 650 9px var(--mono); }
+    .hide { display: none !important; }
+    @media (max-width: 1040px) {
+      .shell { grid-template-columns: 156px minmax(0,1fr); }
+      .rail { padding: 18px 10px 14px; align-items: stretch; }
+      .brand { padding: 3px 4px 24px; gap: 8px; }
+      .brand-name { display: block; font-size: 12px; }
+      .brand-name small { font-size: 9px; }
+      .rail-label, .nav-text, .rail-bottom { display: block; }
+      .rail-label { padding: 8px 8px; }
+      .rail-bottom { padding: 12px 6px 2px; font-size: 10px; }
+      .nav-btn { justify-content: flex-start; padding: 9px 8px; gap: 7px; }
+      .nav-glyph { font-size: 10px; }
+      .dashboard-grid { grid-template-columns: minmax(0,1.2fr) minmax(250px,.8fr); }
+    }
+    @media (max-width: 880px) {
+      .shell { grid-template-columns: 156px minmax(0,1fr); }
+      .rail { padding: 18px 10px 14px; align-items: stretch; }
+      .brand { padding: 3px 4px 24px; gap: 8px; }
+      .brand-name { display: block; font-size: 12px; }
+      .brand-name small { font-size: 9px; }
+      .rail-label, .nav-text, .rail-bottom { display: block; }
+      .rail-label { padding: 8px 8px; }
+      .rail-bottom { padding: 12px 6px 2px; font-size: 10px; }
+      .nav-btn { justify-content: flex-start; min-height: 40px; padding: 9px 8px; gap: 7px; }
+      .nav-glyph { font-size: 10px; }
+      .topbar { padding: 0 16px; }
+      .top-actions .status-pill { max-width: 150px; overflow: hidden; }
+      .content { padding: 22px 15px 30px; }
+      .page-head { display: block; }
+      .page-head .top-actions { margin-top: 13px; }
+      .pipeline-strip { grid-template-columns: 1fr; }
+      .pipeline-step { border-right: 0; border-bottom: 1px solid var(--line); }
+      .pipeline-step:last-child { border-bottom: 0; }
+      .kpi-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+      .dashboard-grid, .load-grid { grid-template-columns: 1fr; }
+      .panel-head { align-items: flex-start; }
+      .file-row { grid-template-columns: minmax(110px,1.2fr) .7fr .6fr; }
+      .table-scroll { max-height: 360px; }
+    }
+    @media (max-width: 640px) {
+      .shell { display: block; padding-bottom: 60px; }
+      .rail { position: fixed; z-index: 5; top: auto; right: 0; bottom: 0; left: 0; width: 100%; height: 60px; padding: 5px 10px; border-top: 1px solid #345066; }
+      .brand, .rail-label, .rail-bottom { display: none; }
+      .nav { display: grid; grid-template-columns: repeat(2,1fr); gap: 8px; height: 100%; }
+      .nav-btn { justify-content: center; min-height: 44px; padding: 7px; }
+      .btn, .select, .search { min-height: 44px; }
+    }
+    @media (max-width: 420px) {
+      .topbar .crumb { font-size: 10px; }
+      .top-actions .status-pill { display: none; }
+      .kpi { padding: 13px 12px; }
+      .kpi-value { font-size: 20px; }
+      .panel-head { flex-direction: column; }
+      .filter-row { width: 100%; }
+      .select, .search { width: 100%; }
+      .drop-actions .btn { flex: 1 1 100%; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <aside class="rail" aria-label="Pipeline dashboard navigation">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">SS</div>
+        <div class="brand-name">SmartStock<small>ETL pipeline</small></div>
+      </div>
+      <div class="rail-label">Workspace</div>
+      <nav class="nav" aria-label="Dashboard views">
+        <button class="nav-btn" type="button" data-view="overview" aria-current="page"><span class="nav-glyph" aria-hidden="true">01</span><span class="nav-text">Overview</span></button>
+        <button class="nav-btn" type="button" data-view="load"><span class="nav-glyph" aria-hidden="true">02</span><span class="nav-text">Load snapshot</span></button>
+      </nav>
+      <div class="rail-bottom"><strong>Browser-only viewer</strong>Reads selected CSV files in this tab. No API calls or database writes.</div>
+    </aside>
+
+    <div class="main">
+      <header class="topbar">
+        <div class="crumb">SmartStock Pipeline <span aria-hidden="true">/</span> <b id="crumbName">Overview</b></div>
+        <div class="top-actions">
+          <span class="status-pill" id="globalStatus"><i class="status-dot" aria-hidden="true"></i><span>No snapshot loaded</span></span>
+          <button class="btn" id="topLoadBtn" type="button">Load snapshot</button>
+        </div>
+      </header>
+
+      <main class="content">
+        <section class="view active" id="overviewView" aria-labelledby="overviewTitle">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Warehouse snapshot monitor</div>
+              <h1 id="overviewTitle">Pipeline data overview</h1>
+              <p class="lead">Inspect the nine cumulative datasets produced by Stage 2. Load one output folder to view its actual rows and summary values.</p>
+            </div>
+            <div class="top-actions">
+              <span class="tag" id="batchTag">No batch selected</span>
+              <button class="btn primary" type="button" data-goto="load">Load files</button>
+            </div>
+          </div>
+
+          <div class="pipeline-strip" aria-label="Pipeline stages, not live execution status">
+            <div class="pipeline-step"><div class="step-title"><span class="step-number">01</span> Extract</div><p class="step-note" id="extractStep">Waiting for package metadata</p></div>
+            <div class="pipeline-step"><div class="step-title"><span class="step-number">02</span> Transform</div><p class="step-note" id="transformStep">No Stage 2 package loaded</p></div>
+            <div class="pipeline-step"><div class="step-title"><span class="step-number">03</span> Warehouse</div><p class="step-note">Not loaded by this dashboard</p></div>
+          </div>
+
+          <div class="section-label">Snapshot measures</div>
+          <div class="kpi-grid">
+            <article class="kpi"><div class="kpi-label">Products</div><div class="kpi-value" id="kpiProducts">—</div><div class="kpi-foot">Rows in <span class="mono">dim_product</span></div></article>
+            <article class="kpi"><div class="kpi-label">Orders</div><div class="kpi-value" id="kpiOrders">—</div><div class="kpi-foot">Rows in <span class="mono">dim_order</span></div></article>
+            <article class="kpi"><div class="kpi-label">Order lines</div><div class="kpi-value" id="kpiLines">—</div><div class="kpi-foot">Rows in <span class="mono">fact_order_item</span></div></article>
+            <article class="kpi"><div class="kpi-label">Latest month amount</div><div class="kpi-value" id="kpiLatestAmount">—</div><div class="kpi-foot" id="kpiLatestMonth">Source amount; currency not inferred</div></article>
+          </div>
+
+          <div class="section-label">Business view</div>
+          <div class="dashboard-grid">
+            <section class="panel" aria-labelledby="salesTitle">
+              <div class="panel-head"><div><h2 id="salesTitle">Monthly reported order amount</h2><small>Source amount by <span class="mono">order_month</span>; no currency symbol added</small></div><span class="tag">agg_monthly_order_sales</span></div>
+              <div class="panel-body chart-wrap" id="salesChart"></div>
+            </section>
+            <section class="panel" aria-labelledby="orderStatusTitle">
+              <div class="panel-head"><div><h2 id="orderStatusTitle">Orders by status</h2><small>Counts from the loaded order dimension</small></div><span class="tag">dim_order</span></div>
+              <div class="panel-body" id="orderStatusChart"></div>
+            </section>
+          </div>
+
+          <div class="dashboard-grid" style="margin-top:12px">
+            <section class="panel" aria-labelledby="inventoryTitle">
+              <div class="panel-head"><div><h2 id="inventoryTitle">Inventory snapshot</h2><small>Per-record status; quantities are not combined across products</small></div><span class="tag">fact_inventory_snapshot</span></div>
+              <div class="panel-body" id="inventorySummary"></div>
+            </section>
+            <section class="panel" aria-labelledby="movementTitle">
+              <div class="panel-head"><div><h2 id="movementTitle">Movement by product</h2><small>Inbound/outbound quantities for one selected product</small></div><select class="select" id="movementProduct" aria-label="Filter movement by product" disabled><option value="">Load product data</option></select></div>
+              <div class="panel-body chart-wrap" id="movementChart"></div>
+            </section>
+          </div>
+
+          <section class="panel table-panel" aria-labelledby="tableTitle">
+            <div class="panel-head">
+              <div><h2 id="tableTitle">Dataset explorer</h2><small id="tableSubtitle">Choose a dataset after loading a snapshot</small></div>
+              <div class="filter-row"><select class="select" id="datasetSelect" aria-label="Choose dataset" disabled><option value="dim_product">Products · dim_product</option></select><input class="search" id="tableSearch" type="search" placeholder="Filter visible rows" aria-label="Filter rows" disabled></div>
+            </div>
+            <div class="table-scroll" id="datasetTable" aria-live="polite"></div>
+          </section>
+
+          <div class="footnote">The dashboard reads selected Stage 2 CSV outputs locally in your browser. It is not the Capstone dashboard and does not run the Stage 3 PostgreSQL loader. Dataset counts and charts remain blank until files are loaded.</div>
+        </section>
+
+        <section class="view" id="loadView" aria-labelledby="loadTitle">
+          <div class="page-head">
+            <div>
+              <div class="eyebrow">Separate dashboard import</div>
+              <h1 id="loadTitle">Load a Stage 2 snapshot</h1>
+              <p class="lead">Choose all nine CSV outputs from the same Stage 2 folder. The page checks expected file names, header order, and row shape before displaying them.</p>
+            </div>
+            <span class="status-pill"><i class="status-dot" aria-hidden="true"></i><span>Local file import</span></span>
+          </div>
+
+          <div class="load-grid">
+            <section class="panel" aria-labelledby="filesTitle">
+              <div class="panel-head"><div><h2 id="filesTitle">Select output files</h2><small>One complete cumulative Stage 2 package</small></div><span class="tag">9 datasets</span></div>
+              <div class="panel-body">
+                <div class="drop-panel" id="dropPanel">
+                  <p><strong>Choose the output folder or select its nine CSV files.</strong></p>
+                  <p class="subtle-note">A header-only file is accepted as a zero-row dataset. Do not mix CSVs from different runs. Optional package metadata can be selected with the files for additional checks.</p>
+                  <div class="drop-actions">
+                    <button class="btn primary" type="button" id="chooseFolder">Choose output folder</button>
+                    <button class="btn" type="button" id="chooseFiles">Choose CSV/package files</button>
+                  </div>
+                  <input class="hidden-input" id="folderInput" type="file" webkitdirectory multiple aria-label="Choose Stage 2 output folder">
+                  <input class="hidden-input" id="filesInput" type="file" accept=".csv,.json,application/json,text/csv" multiple aria-label="Choose Stage 2 package files">
+                </div>
+
+                <div class="file-grid" id="fileChecklist"></div>
+                <div class="file-summary" id="fileSummary" role="status" aria-live="polite">Select one output folder or all nine CSV files. Nothing is loaded until you press the button below.</div>
+                <div class="load-actions">
+                  <button class="btn primary" type="button" id="loadDataBtn" disabled>Load snapshot into dashboard</button>
+                  <button class="btn" type="button" id="clearDataBtn">Clear loaded data</button>
+                </div>
+              </div>
+            </section>
+
+            <section class="panel" aria-labelledby="checksTitle">
+              <div class="panel-head"><div><h2 id="checksTitle">What this import verifies</h2><small>Viewer checks are not a replacement for Stage 3</small></div></div>
+              <div class="panel-body">
+                <div class="integrity-list">
+                  <div class="integrity-row"><span class="integrity-mark">01</span><div><strong>Exact dataset set</strong><span>All nine required output names must be present; duplicate or missing dataset files block loading.</span></div></div>
+                  <div class="integrity-row"><span class="integrity-mark">02</span><div><strong>Column contract</strong><span>Each CSV header must match the Stage 2 contract exactly, including column order.</span></div></div>
+                  <div class="integrity-row"><span class="integrity-mark">03</span><div><strong>Row shape</strong><span>Each parsed row must have the same number of fields as its header. Zero-row CSVs are allowed.</span></div></div>
+                  <div class="integrity-row"><span class="integrity-mark">04</span><div><strong>Optional handover metadata</strong><span>If manifest, acceptance, and ready-marker files are supplied, the page checks approval fields, row counts, declared columns, and SHA-256 checksums where the browser supports them.</span></div></div>
+                </div>
+                <div class="notice"><strong>Separate meanings:</strong> “Load snapshot into dashboard” reads files into this browser tab for viewing. It does not write to PostgreSQL, call an API, save the files, or mark a Stage 3 load as complete. Use the Pipeline’s approved Stage 3 CLI workflow for the warehouse load.</div>
+              </div>
+            </section>
+          </div>
+          <div class="footnote">Files are held in page memory only and are cleared when you press “Clear loaded data” or close/reload the tab. The dashboard intentionally does not invent example rows or default metrics.</div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      "use strict";
+      const schemas = {
+        dim_product: ["product_id","product_name","category","unit_price","reorder_level","product_status","updated_at"],
+        dim_order: ["order_id","customer_id","order_date","order_status","reported_total_amount"],
+        fact_order_item: ["order_item_id","order_id","product_id","order_date","order_status","quantity","unit_price","line_amount"],
+        fact_inventory_snapshot: ["inventory_id","product_id","quantity_on_hand","reorder_level","last_updated","stock_level"],
+        fact_stock_movement: ["movement_id","product_id","movement_date","movement_month","movement_year","movement_direction","quantity","reference_id"],
+        agg_monthly_product_demand: ["order_month","product_id","quantity_sold","movement_class"],
+        agg_monthly_order_sales: ["order_month","order_count","sales_amount"],
+        agg_monthly_product_movement: ["movement_month","product_id","quantity_in","quantity_out"],
+        agg_annual_stock_in: ["movement_year","product_id","quantity_in"]
+      };
+      const labels = {
+        dim_product: "Products · dim_product",
+        dim_order: "Orders · dim_order",
+        fact_order_item: "Order lines · fact_order_item",
+        fact_inventory_snapshot: "Inventory · fact_inventory_snapshot",
+        fact_stock_movement: "Movements · fact_stock_movement",
+        agg_monthly_product_demand: "Monthly demand · agg_monthly_product_demand",
+        agg_monthly_order_sales: "Monthly sales · agg_monthly_order_sales",
+        agg_monthly_product_movement: "Monthly movements · agg_monthly_product_movement",
+        agg_annual_stock_in: "Annual stock-in · agg_annual_stock_in"
+      };
+      const hiddenColumns = { dim_order: new Set(["customer_id"]), fact_stock_movement: new Set(["reference_id"]) };
+      const state = { scanned: {}, metadataFiles: {}, issues: [], data: null, metadataReport: null, files: {} };
+      const $ = (id) => document.getElementById(id);
+      const fmt = (value, digits = 2) => Number(value).toLocaleString(undefined, { maximumFractionDigits: digits });
+      const number = (value) => {
+        if (value === null || value === undefined || String(value).trim() === "") return null;
+        const result = Number(value);
+        return Number.isFinite(result) ? result : null;
+      };
+      const esc = (value) => String(value ?? "");
+      const asText = (el, value) => { el.textContent = value; };
+
+      function parseCsv(text) {
+        const input = text.replace(/^\uFEFF/, "");
+        const rows = [];
+        let row = [], field = "", quoted = false;
+        for (let i = 0; i < input.length; i += 1) {
+          const ch = input[i];
+          if (quoted) {
+            if (ch === '"' && input[i + 1] === '"') { field += '"'; i += 1; }
+            else if (ch === '"') quoted = false;
+            else field += ch;
+          } else if (ch === '"') {
+            if (field.length) throw new Error("Unexpected quote inside an unquoted CSV field.");
+            quoted = true;
+          } else if (ch === ",") {
+            row.push(field); field = "";
+          } else if (ch === "\n" || ch === "\r") {
+            if (ch === "\r" && input[i + 1] === "\n") i += 1;
+            row.push(field); field = "";
+            if (row.some((cell) => cell !== "") || row.length > 1) rows.push(row);
+            row = [];
+          } else field += ch;
+        }
+        if (quoted) throw new Error("Unclosed quoted field in CSV.");
+        row.push(field);
+        if (row.some((cell) => cell !== "") || row.length > 1) rows.push(row);
+        if (!rows.length) throw new Error("CSV is empty; expected its contract header.");
+        return rows;
+      }
+
+      function fileBase(file) {
+        const source = file.webkitRelativePath || file.name;
+        return source.split(/[\\/]/).pop();
+      }
+      function datasetFromName(name) {
+        return name.toLowerCase().endsWith(".csv") ? name.slice(0, -4) : "";
+      }
+      function makeRecord(header, values) {
+        const record = {};
+        header.forEach((key, index) => { record[key] = values[index] ?? ""; });
+        return record;
+      }
+
+      function setChecklist(scanned = {}, issues = []) {
+        const root = $("fileChecklist");
+        root.replaceChildren();
+        const header = document.createElement("div");
+        header.className = "file-row header";
+        ["Expected CSV", "Rows", "Check"].forEach((label) => { const cell = document.createElement("span"); cell.textContent = label; header.appendChild(cell); });
+        root.appendChild(header);
+        Object.entries(schemas).forEach(([name]) => {
+          const row = document.createElement("div"); row.className = "file-row";
+          const file = scanned[name];
+          const cells = [
+            ["span", `file-name`, `${name}.csv`],
+            ["span", "file-state", file ? fmt(file.rows.length, 0) : "—"],
+            ["span", `file-state ${file?.valid ? "ok" : file ? "fail" : ""}`, file?.valid ? "Header OK" : file ? "Invalid" : "Missing"]
+          ];
+          cells.forEach(([tag, cls, text]) => { const cell = document.createElement(tag); cell.className = cls; cell.textContent = text; row.appendChild(cell); });
+          root.appendChild(row);
+        });
+        const extras = [...issues];
+        if (extras.length) {
+          const error = document.createElement("div"); error.className = "file-summary bad";
+          error.textContent = extras.join(" "); root.appendChild(error);
+        }
+      }
+
+      async function scanFiles(fileList) {
+        state.scanned = {}; state.metadataFiles = {}; state.issues = []; state.files = {};
+        const list = Array.from(fileList || []);
+        const seenMeta = new Set();
+        for (const file of list) {
+          const base = fileBase(file);
+          const lower = base.toLowerCase();
+          if (["manifest.json","acceptance.json","handover_ready.json"].includes(lower)) {
+            if (seenMeta.has(lower)) state.issues.push(`Duplicate metadata file: ${base}.`);
+            else { state.metadataFiles[lower] = file; seenMeta.add(lower); }
+            continue;
+          }
+          const dataset = datasetFromName(base);
+          if (!dataset || !schemas[dataset]) continue;
+          if (state.scanned[dataset]) { state.issues.push(`Duplicate dataset file for ${dataset}.`); continue; }
+          try {
+            const parsed = parseCsv(await file.text());
+            const header = parsed[0];
+            const expected = schemas[dataset];
+            const validHeader = header.length === expected.length && header.every((field, index) => field === expected[index]);
+            const malformedRow = parsed.slice(1).findIndex((values) => values.length !== expected.length);
+            if (!validHeader) {
+              state.scanned[dataset] = { file, rows: [], valid: false, issue: `Header mismatch in ${base}; expected exact contract column order.` };
+            } else if (malformedRow !== -1) {
+              state.scanned[dataset] = { file, rows: [], valid: false, issue: `Row ${malformedRow + 2} in ${base} has a different field count than its header.` };
+            } else {
+              state.scanned[dataset] = { file, rows: parsed.slice(1).map((values) => makeRecord(header, values)), valid: true };
+            }
+          } catch (error) {
+            state.scanned[dataset] = { file, rows: [], valid: false, issue: `${base}: ${error.message}` };
+          }
+        }
+        const missing = Object.keys(schemas).filter((name) => !state.scanned[name]);
+        if (missing.length) state.issues.push(`Missing ${missing.length} required dataset file${missing.length === 1 ? "" : "s"}.`);
+        for (const item of Object.values(state.scanned)) if (!item.valid && item.issue) state.issues.push(item.issue);
+        setChecklist(state.scanned, state.issues);
+        const ready = missing.length === 0 && Object.keys(schemas).every((name) => state.scanned[name]?.valid) && state.issues.length === 0;
+        $("loadDataBtn").disabled = !ready;
+        const summary = $("fileSummary"); summary.className = "file-summary";
+        if (ready) {
+          summary.classList.add("good");
+          summary.textContent = `All nine dataset files pass header and row-shape checks. Rows: ${Object.entries(state.scanned).map(([name, item]) => `${name} ${fmt(item.rows.length,0)}`).join(" · ")}.`;
+        } else {
+          summary.classList.add(state.issues.some((issue) => issue.startsWith("Missing")) ? "warn" : "bad");
+          summary.textContent = state.issues.join(" ") || "Choose one complete set of nine Stage 2 CSV files.";
+        }
+      }
+
+      async function sha256(file) {
+        if (!window.crypto?.subtle) return null;
+        const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+        return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, "0")).join("");
+      }
+      async function parseJsonFile(file, name) {
+        try { return JSON.parse(await file.text()); }
+        catch { throw new Error(`${name} is not valid JSON.`); }
+      }
+      const sameList = (a, b) => Array.isArray(a) && Array.isArray(b) && a.length === b.length && [...a].sort().every((value, index) => value === [...b].sort()[index]);
+
+      async function verifyMetadata() {
+        const files = state.metadataFiles;
+        const names = ["manifest.json","acceptance.json","handover_ready.json"];
+        const present = names.filter((name) => files[name]);
+        if (!present.length) return { kind: "not-provided", title: "Package metadata not selected", detail: "CSV schemas and row shapes were checked; approval and checksum evidence were not supplied." };
+        if (present.length !== names.length) return { kind: "incomplete", title: "Package metadata incomplete", detail: `Found ${present.length} of ${names.length} required metadata files. CSVs may still be viewed, but handover status is unverified.` };
+        const issues = [];
+        try {
+          const manifestFile = files["manifest.json"];
+          const [manifest, acceptance, marker] = await Promise.all(names.map((name) => parseJsonFile(files[name], name)));
+          if (manifest.snapshot_type !== "FULL_CUMULATIVE") issues.push("Manifest is not marked FULL_CUMULATIVE.");
+          if (manifest.status !== "SUCCESS" || manifest.stage2_acceptance_status !== "APPROVED") issues.push("Manifest does not report an approved successful Stage 2 run.");
+          if (acceptance.acceptance_status !== "APPROVED" || acceptance.decision !== "APPROVED") issues.push("Acceptance record is not APPROVED.");
+          if (marker.acceptance_status !== "APPROVED") issues.push("Handover marker is not APPROVED.");
+          if (!manifest.run_id || acceptance.run_id !== manifest.run_id || marker.run_id !== manifest.run_id) issues.push("Run IDs do not match across the manifest, acceptance, and ready marker.");
+          if (acceptance.parent_run_id !== manifest.parent_run_id || marker.parent_run_id !== manifest.parent_run_id) issues.push("Parent run IDs do not match across the handover metadata.");
+          if (acceptance.batch_id !== manifest.batch_id) issues.push("Batch IDs do not match between the manifest and acceptance record.");
+          const declared = manifest.datasets || {};
+          if (!sameList(Object.keys(declared), Object.keys(schemas))) issues.push("Manifest dataset set does not match the required nine datasets.");
+          for (const [dataset, data] of Object.entries(state.scanned)) {
+            const entry = declared[dataset];
+            if (!entry) { issues.push(`Manifest has no entry for ${dataset}.`); continue; }
+            if (entry.file !== `${dataset}.csv`) issues.push(`Manifest filename mismatch for ${dataset}.`);
+            if (entry.record_count !== data.rows.length) issues.push(`Manifest row count mismatch for ${dataset}.`);
+            if (!sameList(entry.columns, schemas[dataset])) issues.push(`Manifest column contract mismatch for ${dataset}.`);
+            const digest = await sha256(data.file);
+            if (digest && entry.sha256 !== digest) issues.push(`SHA-256 mismatch for ${dataset}.`);
+          }
+          const manifestDigest = await sha256(manifestFile);
+          if (manifestDigest && acceptance.manifest_sha256 !== manifestDigest) issues.push("Manifest SHA-256 does not match the acceptance record.");
+          const zeroRows = Object.entries(state.scanned).filter(([, data]) => data.rows.length === 0).map(([dataset]) => dataset).sort();
+          if (!sameList(manifest.empty_output_datasets_needing_review || [], zeroRows)) issues.push("Manifest zero-row list does not match the loaded datasets.");
+          if (!sameList(acceptance.empty_output_datasets_needing_review || [], zeroRows)) issues.push("Acceptance zero-row list does not match the loaded datasets.");
+          const review = manifest.empty_dataset_review || {};
+          const acceptanceReview = acceptance.empty_dataset_review || {};
+          if (acceptanceReview.status !== review.status || !sameList(acceptanceReview.empty_datasets || [], review.empty_datasets || []) || !sameList(acceptanceReview.acknowledged_empty_datasets || [], review.acknowledged_empty_datasets || []) || acceptanceReview.reviewer !== review.reviewer || acceptanceReview.review_note !== review.review_note) issues.push("Empty-output review fields do not match between the manifest and acceptance record.");
+          if (zeroRows.length) {
+            if (review.status !== "REVIEWED" || !sameList(review.empty_datasets, zeroRows) || !sameList(review.acknowledged_empty_datasets, zeroRows) || !String(review.reviewer || "").trim() || !String(review.review_note || "").trim()) issues.push("Zero-row reviewer acknowledgment is missing or mismatched.");
+          } else if (review.status !== "NOT_REQUIRED") issues.push("Unexpected zero-row review status in manifest.");
+          if (issues.length) return { kind: "failed", title: "Metadata checks found issues", detail: issues.join(" ") };
+          const checksumNote = window.crypto?.subtle ? "File names, contracts, row counts, approval fields, and SHA-256 checksums match." : "Approval fields, file names, contracts, and row counts match; this browser could not verify SHA-256 checksums.";
+          return { kind: window.crypto?.subtle ? "verified" : "partial", title: window.crypto?.subtle ? "Stage 2 package metadata verified" : "Stage 2 metadata partially checked", detail: checksumNote, runId: manifest.run_id, parentRunId: manifest.parent_run_id, batchId: manifest.batch_id };
+        } catch (error) {
+          return { kind: "failed", title: "Metadata could not be verified", detail: error.message };
+        }
+      }
+
+      function emptyMarkup(title, detail) {
+        const box = document.createElement("div"); box.className = "empty-state";
+        const mark = document.createElement("span"); mark.className = "empty-mark"; mark.textContent = "—";
+        const strong = document.createElement("strong"); strong.textContent = title;
+        const note = document.createElement("span"); note.textContent = detail;
+        box.append(mark, strong, note); return box;
+      }
+      function svgEl(name, attrs = {}) {
+        const element = document.createElementNS("http://www.w3.org/2000/svg", name);
+        Object.entries(attrs).forEach(([key, value]) => element.setAttribute(key, String(value)));
+        return element;
+      }
+
+      function drawSalesChart() {
+        const host = $("salesChart"); host.replaceChildren();
+        const rows = state.data?.agg_monthly_order_sales || [];
+        const values = rows.map((row) => ({ month: row.order_month, amount: number(row.sales_amount), orders: number(row.order_count) }))
+          .filter((row) => row.month && row.amount !== null).sort((a,b) => a.month.localeCompare(b.month)).slice(-8);
+        if (!values.length) { host.appendChild(emptyMarkup("No monthly sales rows", "Load the Stage 2 sales aggregate to see its actual month-by-month values.")); return; }
+        const svg = svgEl("svg", { viewBox: "0 0 720 238", role: "img", "aria-label": "Monthly reported order amount from loaded data" });
+        const left = 48, top = 18, plotW = 642, plotH = 158;
+        const max = Math.max(...values.map((item) => item.amount), 0);
+        const scale = max > 0 ? max : 1;
+        for (let i = 0; i <= 3; i += 1) {
+          const y = top + (plotH * i / 3);
+          svg.appendChild(svgEl("line", { x1:left, y1:y, x2:left + plotW, y2:y, stroke:"#e7edf1", "stroke-width":1 }));
+          const label = svgEl("text", { x:left - 8, y:y + 4, "text-anchor":"end", fill:"#82909c", "font-size":10 });
+          label.textContent = fmt(max * (1 - i / 3), 0); svg.appendChild(label);
+        }
+        const slot = plotW / values.length, barW = Math.min(42, slot * .52);
+        values.forEach((item, index) => {
+          const height = max > 0 ? Math.max(2, item.amount / scale * plotH) : 2;
+          const x = left + index * slot + (slot - barW) / 2, y = top + plotH - height;
+          const rect = svgEl("rect", { x, y, width:barW, height, rx:4, fill:"#087f83" });
+          const title = svgEl("title"); title.textContent = `${item.month}: ${fmt(item.amount)} amount; ${item.orders ?? "unknown"} orders`;
+          rect.appendChild(title); svg.appendChild(rect);
+          const month = svgEl("text", { x:x + barW / 2, y:top + plotH + 19, "text-anchor":"middle", fill:"#687886", "font-size":9 });
+          month.textContent = item.month.slice(2); svg.appendChild(month);
+        });
+        host.appendChild(svg);
+      }
+
+      function drawStatusChart() {
+        const host = $("orderStatusChart"); host.replaceChildren();
+        const rows = state.data?.dim_order || [];
+        if (!rows.length) { host.appendChild(emptyMarkup("No order rows", "Status counts appear here only after orders are loaded.")); return; }
+        const counts = new Map();
+        rows.forEach((row) => { const key = row.order_status?.trim() || "Blank status"; counts.set(key, (counts.get(key) || 0) + 1); });
+        const max = Math.max(...counts.values(), 1), list = document.createElement("div"); list.className = "status-list";
+        [...counts.entries()].sort((a,b) => b[1]-a[1] || a[0].localeCompare(b[0])).slice(0,7).forEach(([name,count]) => {
+          const line = document.createElement("div"); line.className = "status-row";
+          const label = document.createElement("span"); label.className = "status-name"; label.title = name; label.textContent = name;
+          const track = document.createElement("span"); track.className = "bar-track";
+          const fill = document.createElement("span"); fill.className = "bar-fill"; fill.style.width = `${count/max*100}%`; track.appendChild(fill);
+          const total = document.createElement("span"); total.className = "status-count"; total.textContent = fmt(count,0);
+          line.append(label,track,total); list.appendChild(line);
+        });
+        host.appendChild(list);
+        const note = document.createElement("p"); note.className = "subtle-note"; note.textContent = `${fmt(rows.length,0)} loaded order rows; status labels are shown as supplied by Stage 2.`; host.appendChild(note);
+      }
+
+      function drawInventory() {
+        const host = $("inventorySummary"); host.replaceChildren();
+        const rows = state.data?.fact_inventory_snapshot || [];
+        if (!rows.length) { host.appendChild(emptyMarkup("No inventory snapshot rows", "No inventory quantity is inferred when the dataset is empty.")); return; }
+        const known = rows.filter((row) => number(row.quantity_on_hand) !== null && number(row.reorder_level) !== null);
+        const low = known.filter((row) => number(row.quantity_on_hand) <= number(row.reorder_level));
+        const wrap = document.createElement("div");
+        const top = document.createElement("div"); top.className = "status-row"; top.style.gridTemplateColumns = "1fr auto";
+        const label = document.createElement("strong"); label.textContent = "At or below recorded reorder level";
+        const value = document.createElement("span"); value.className = "status-count"; value.textContent = `${fmt(low.length,0)} / ${fmt(known.length,0)}`;
+        top.append(label,value); wrap.appendChild(top);
+        const note = document.createElement("p"); note.className = "subtle-note"; note.textContent = `Comparison uses only ${fmt(known.length,0)} rows with both quantity and reorder level. Quantities are not summed across products.`; wrap.appendChild(note);
+        const statusCounts = new Map();
+        rows.forEach((row) => { const status = row.stock_level?.trim() || "Blank status"; statusCounts.set(status,(statusCounts.get(status)||0)+1); });
+        const heading = document.createElement("p"); heading.className = "section-label"; heading.textContent = "Stage 2 stock-level labels"; wrap.appendChild(heading);
+        const list = document.createElement("div"); list.className = "status-list";
+        [...statusCounts.entries()].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0])).slice(0,6).forEach(([status,count])=>{
+          const row=document.createElement("div");row.className="status-row";
+          const name=document.createElement("span");name.className="status-name";name.textContent=status;
+          const track=document.createElement("span");track.className="bar-track";
+          const fill=document.createElement("span");fill.className="bar-fill";fill.style.width=`${count/rows.length*100}%`;track.appendChild(fill);
+          const total=document.createElement("span");total.className="status-count";total.textContent=fmt(count,0);
+          row.append(name,track,total);list.appendChild(row);
+        });
+        wrap.appendChild(list); host.appendChild(wrap);
+      }
+
+      function drawMovement() {
+        const host = $("movementChart"); host.replaceChildren();
+        const data = state.data?.agg_monthly_product_movement || [];
+        const products = state.data?.dim_product || [];
+        const select = $("movementProduct");
+        const prior = select.value;
+        select.replaceChildren();
+        if (!products.length) { const option=document.createElement("option");option.value="";option.textContent="No products loaded";select.appendChild(option);select.disabled=true;host.appendChild(emptyMarkup("No movement data", "Load product and monthly movement datasets to explore one product."));return; }
+        const productIds = [...new Set(products.map((row)=>row.product_id).filter(Boolean))].sort((a,b)=>String(a).localeCompare(String(b),undefined,{numeric:true}));
+        productIds.forEach((id)=>{const option=document.createElement("option");option.value=id;option.textContent=`${id} · ${products.find((row)=>row.product_id===id)?.product_name||"Product"}`;select.appendChild(option);});
+        select.disabled=false;
+        if(productIds.includes(prior)) select.value=prior;
+        if(!data.length){host.appendChild(emptyMarkup("No monthly movement rows", "The loaded aggregate contains no movement values to display."));return;}
+        const chosen=select.value||productIds[0];
+        const rows=data.filter((row)=>row.product_id===chosen).map((row)=>({month:row.movement_month,inbound:number(row.quantity_in),outbound:number(row.quantity_out)})).filter((row)=>row.month).sort((a,b)=>a.month.localeCompare(b.month)).slice(-8);
+        if(!rows.length){host.appendChild(emptyMarkup("No movement for this product", "Select a product with rows in the loaded aggregate."));return;}
+        const svg=svgEl("svg",{viewBox:"0 0 500 225",role:"img", "aria-label":`Monthly inbound and outbound movement for product ${chosen}`});
+        const left=40,top=15,plotW=440,plotH=155,max=Math.max(1,...rows.flatMap((row)=>[row.inbound||0,row.outbound||0])),slot=plotW/rows.length,barW=Math.min(18,slot*.28);
+        for(let i=0;i<=2;i++){const y=top+plotH*i/2;svg.appendChild(svgEl("line",{x1:left,y1:y,x2:left+plotW,y2:y,stroke:"#e7edf1","stroke-width":1}));}
+        rows.forEach((row,index)=>{
+          const groupX=left+index*slot+slot/2;
+          [[row.inbound||0,"#087f83",-barW-2],[row.outbound||0,"#6957c8",2]].forEach(([value,color,offset])=>{
+            const h=max>0?Math.max(value>0?2:0,value/max*plotH):0;
+            if(h>0)svg.appendChild(svgEl("rect",{x:groupX+offset,y:top+plotH-h,width:barW,height:h,rx:3,fill:color}));
+          });
+          const label=svgEl("text",{x:groupX,y:top+plotH+18,"text-anchor":"middle",fill:"#687886","font-size":9});label.textContent=row.month.slice(2);svg.appendChild(label);
+        });
+        const legend=document.createElement("p");legend.className="subtle-note";legend.textContent=`Product ${chosen} · teal inbound · violet outbound · values stay scoped to this product.`;host.append(svg,legend);
+      }
+
+      function renderDatasetOptions() {
+        const select=$("datasetSelect"), previous=select.value; select.replaceChildren();
+        Object.keys(schemas).forEach((name)=>{const option=document.createElement("option");option.value=name;option.textContent=labels[name];select.appendChild(option);});
+        select.disabled=!state.data;
+        if(state.data&&schemas[previous])select.value=previous;
+      }
+      function renderTable() {
+        const host=$("datasetTable");host.replaceChildren();
+        if(!state.data){host.appendChild(emptyMarkup("No snapshot loaded", "Open Load snapshot and select all nine Stage 2 CSVs to browse the actual dataset rows."));return;}
+        const dataset=$("datasetSelect").value||"dim_product", rows=state.data[dataset]||[], hidden=hiddenColumns[dataset]||new Set(), columns=schemas[dataset].filter((column)=>!hidden.has(column));
+        const query=$("tableSearch").value.trim().toLowerCase();
+        const filtered=rows.filter((row)=>!query||columns.some((column)=>String(row[column]??"").toLowerCase().includes(query)));
+        const table=document.createElement("table");
+        const thead=document.createElement("thead"), header=document.createElement("tr");
+        columns.forEach((column)=>{const th=document.createElement("th");th.scope="col";th.textContent=column;header.appendChild(th);});
+        thead.appendChild(header);table.appendChild(thead);
+        const tbody=document.createElement("tbody"), shown=filtered.slice(0,100);
+        shown.forEach((record)=>{const tr=document.createElement("tr");columns.forEach((column)=>{const td=document.createElement("td");td.textContent=esc(record[column]);td.title=esc(record[column]);tr.appendChild(td);});tbody.appendChild(tr);});
+        table.appendChild(tbody);host.appendChild(table);
+        const note=document.createElement("div");note.className="count-note";note.style.padding="10px 12px";note.textContent=`${fmt(filtered.length,0)} matching row${filtered.length===1?"":"s"} of ${fmt(rows.length,0)}${filtered.length>100?" · showing first 100":""}. Customer IDs and movement reference IDs are hidden in this view.`;host.appendChild(note);
+        $("tableSubtitle").textContent=`${labels[dataset]} · ${fmt(rows.length,0)} rows`;
+      }
+
+      function renderOverview() {
+        const loaded=Boolean(state.data);
+        asText($("kpiProducts"),loaded?fmt(state.data.dim_product.length,0):"—");
+        asText($("kpiOrders"),loaded?fmt(state.data.dim_order.length,0):"—");
+        asText($("kpiLines"),loaded?fmt(state.data.fact_order_item.length,0):"—");
+        const sales=state.data?.agg_monthly_order_sales||[];
+        const latest=[...sales].filter((row)=>row.order_month).sort((a,b)=>String(a.order_month).localeCompare(String(b.order_month))).at(-1);
+        asText($("kpiLatestAmount"),latest&&number(latest.sales_amount)!==null?fmt(number(latest.sales_amount)):loaded?"—":"—");
+        asText($("kpiLatestMonth"),latest?`${latest.order_month} · source amount; currency not inferred`:loaded?"No monthly sales row loaded":"Source amount; currency not inferred");
+        const meta=state.metadataReport;
+        const status=$("globalStatus");status.className=`status-pill ${!loaded?"":meta?.kind==="verified"?"good":meta?.kind==="failed"?"bad":"warn"}`;
+        status.lastElementChild.textContent=!loaded?"No snapshot loaded":meta?.kind==="verified"?"Snapshot loaded · metadata verified":meta?.kind==="failed"?"Snapshot loaded · metadata issue":"Snapshot loaded · approval unverified";
+        asText($("batchTag"),loaded?(meta?.batchId?`Batch ${meta.batchId}`:"Loaded · no batch metadata"):"No batch selected");
+        asText($("extractStep"),loaded?(meta?.parentRunId?`Parent run ${meta.parentRunId}`:"Stage 1 run ID not supplied"):"Waiting for package metadata");
+        asText($("transformStep"),loaded?(meta?.kind==="verified"?"APPROVED · metadata and checksums verified":meta?.kind==="failed"?"Metadata checks failed · view only":"Loaded CSVs · approval not verified"):"No Stage 2 package loaded");
+        drawSalesChart();drawStatusChart();drawInventory();drawMovement();renderDatasetOptions();
+        $("tableSearch").disabled=!loaded;renderTable();
+      }
+
+      function showView(name) {
+        const overview=name==="overview";
+        $("overviewView").classList.toggle("active",overview);
+        $("loadView").classList.toggle("active",!overview);
+        document.querySelectorAll(".nav-btn").forEach((button)=>{
+          if(button.dataset.view===name)button.setAttribute("aria-current","page");else button.removeAttribute("aria-current");
+        });
+        asText($("crumbName"),overview?"Overview":"Load snapshot");
+      }
+
+      async function loadSnapshot() {
+        const required=Object.keys(schemas);
+        if(!required.every((name)=>state.scanned[name]?.valid))return;
+        const data={};required.forEach((name)=>{data[name]=state.scanned[name].rows;state.files[name]=state.scanned[name].file;});
+        state.data=data;
+        const report=await verifyMetadata();state.metadataReport=report;
+        $("tableSearch").value="";renderOverview();showView("overview");
+      }
+      function clearSnapshot() {
+        state.scanned={};state.metadataFiles={};state.issues=[];state.data=null;state.metadataReport=null;state.files={};
+        $("folderInput").value="";$("filesInput").value="";$("tableSearch").value="";
+        $("loadDataBtn").disabled=true;
+        $("fileSummary").className="file-summary";$("fileSummary").textContent="Select one output folder or all nine CSV files. Nothing is loaded until you press the button below.";
+        setChecklist();renderOverview();
+      }
+
+      document.querySelectorAll(".nav-btn").forEach((button)=>button.addEventListener("click",()=>showView(button.dataset.view)));
+      document.querySelectorAll("[data-goto]").forEach((button)=>button.addEventListener("click",()=>showView(button.dataset.goto)));
+      $("topLoadBtn").addEventListener("click",()=>showView("load"));
+      $("chooseFolder").addEventListener("click",()=>$("folderInput").click());
+      $("chooseFiles").addEventListener("click",()=>$("filesInput").click());
+      $("folderInput").addEventListener("change",(event)=>scanFiles(event.target.files));
+      $("filesInput").addEventListener("change",(event)=>scanFiles(event.target.files));
+      $("loadDataBtn").addEventListener("click",loadSnapshot);
+      $("clearDataBtn").addEventListener("click",clearSnapshot);
+      $("datasetSelect").addEventListener("change",renderTable);
+      $("tableSearch").addEventListener("input",renderTable);
+      $("movementProduct").addEventListener("change",drawMovement);
+      const drop=$("dropPanel");
+      ["dragenter","dragover"].forEach((eventName)=>drop.addEventListener(eventName,(event)=>{event.preventDefault();drop.classList.add("dragging");}));
+      ["dragleave","drop"].forEach((eventName)=>drop.addEventListener(eventName,(event)=>{event.preventDefault();drop.classList.remove("dragging");}));
+      drop.addEventListener("drop",(event)=>scanFiles(event.dataTransfer.files));
+      setChecklist();renderOverview();
+    })();
+  </script>
+</body>
+</html>

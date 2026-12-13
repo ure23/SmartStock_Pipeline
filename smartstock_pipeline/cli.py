@@ -36,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--transform-output-dir", required=True, help="New Stage 2 output directory")
     run.add_argument("--config", required=True, help="Owner-only Stage 2 business-configuration JSON")
     run.add_argument("--state-dir", required=True, help="Private persistent Stage 2 reference-state directory")
+    run.add_argument("--transform-log-dir", required=True, help="Owner-only Stage 2 per-run log directory")
     return parser
 
 
@@ -63,6 +64,7 @@ def _add_transformation_arguments(
     parser.add_argument(output_option, required=True, help="New private Stage 2 output directory")
     parser.add_argument("--config", required=True, help="Owner-only Stage 2 business-configuration JSON")
     parser.add_argument("--state-dir", required=True, help="Private persistent Stage 2 reference-state directory")
+    parser.add_argument("--log-dir", required=True, help="Owner-only Stage 2 per-run log directory")
 
 
 def _read_json(path: Path) -> dict:
@@ -127,8 +129,8 @@ def _extract(mode: str, output_dir: str) -> tuple[int, Path]:
     return 0, destination
 
 
-def _transform(input_dir: str, output_dir: str, config: str, state_dir: str) -> int:
-    result = transform.run_transformation(input_dir, output_dir, config, state_dir)
+def _transform(input_dir: str, output_dir: str, config: str, state_dir: str, log_dir: str) -> int:
+    result = transform.run_transformation(input_dir, output_dir, config, state_dir, log_dir=log_dir)
     print(
         f"Stage 2 {result['status']}: run={result['run_id']} "
         f"parent={result['parent_run_id']} output={result['output_dir']} "
@@ -144,7 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             exit_code, _ = _extract(args.mode, args.output_dir)
             return exit_code
         if args.command == "transform":
-            return _transform(args.input_dir, args.output_dir, args.config, args.state_dir)
+            return _transform(args.input_dir, args.output_dir, args.config, args.state_dir, args.log_dir)
 
         exit_code, handover_dir = _extract(args.mode, args.output_dir)
         if exit_code != 0:
@@ -154,6 +156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.transform_output_dir,
             args.config,
             args.state_dir,
+            args.transform_log_dir,
         )
     except Exception as exc:
         print(f"SmartStock pipeline failed: {safe_error_summary(exc)}", file=sys.stderr)

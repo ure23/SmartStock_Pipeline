@@ -1,0 +1,578 @@
+{
+  "attempt_id": "TRF-b4198754-637f-4134-acf2-bd1cf66173e1",
+  "batch_id": "RUN-SYNTHETIC-ETL-20261213",
+  "batch_rejected_rows": 0,
+  "configuration_sha256": "dd1f4e250578fe9512efff37486fde19b4f09a979d797f3bb4fea21290853f51",
+  "created_at": "2026-12-13T02:30:37.196095+00:00",
+  "datasets": {
+    "agg_annual_stock_in": {
+      "columns": [
+        "movement_year",
+        "product_id",
+        "quantity_in"
+      ],
+      "file": "agg_annual_stock_in.csv",
+      "record_count": 20,
+      "sha256": "8a54a10dfb607da528fd5b36e13efe7f4f5450ded17aa32df33752a5c4ef54c2"
+    },
+    "agg_monthly_order_sales": {
+      "columns": [
+        "order_month",
+        "order_count",
+        "sales_amount"
+      ],
+      "file": "agg_monthly_order_sales.csv",
+      "record_count": 20,
+      "sha256": "2df98443bf9572fb4da56af2f9eea9e6af37244a2874f6929724ab860f98e327"
+    },
+    "agg_monthly_product_demand": {
+      "columns": [
+        "order_month",
+        "product_id",
+        "quantity_sold",
+        "movement_class"
+      ],
+      "file": "agg_monthly_product_demand.csv",
+      "record_count": 20,
+      "sha256": "0fcf8299d419f3c37d707d04e6306c59ac17ac254ae1b6960c912d778d26c068"
+    },
+    "agg_monthly_product_movement": {
+      "columns": [
+        "movement_month",
+        "product_id",
+        "quantity_in",
+        "quantity_out"
+      ],
+      "file": "agg_monthly_product_movement.csv",
+      "record_count": 20,
+      "sha256": "5c7742ef3e43af99f589a29f0324971d670b4a42ac7dace5683fd2494ede0705"
+    },
+    "dim_order": {
+      "columns": [
+        "order_id",
+        "customer_id",
+        "order_date",
+        "order_status",
+        "reported_total_amount"
+      ],
+      "file": "dim_order.csv",
+      "record_count": 20,
+      "sha256": "2d573cad9fc1f4959076b560b07fd49504a3cec73929ea853d9620f209a96ecc"
+    },
+    "dim_product": {
+      "columns": [
+        "product_id",
+        "product_name",
+        "category",
+        "unit_price",
+        "reorder_level",
+        "product_status",
+        "updated_at"
+      ],
+      "file": "dim_product.csv",
+      "record_count": 20,
+      "sha256": "41aac85ab684a43ce2a4aac6573416ff03bec766eb24ceb54fe346f87e23634a"
+    },
+    "fact_inventory_snapshot": {
+      "columns": [
+        "inventory_id",
+        "product_id",
+        "quantity_on_hand",
+        "reorder_level",
+        "last_updated",
+        "stock_level"
+      ],
+      "file": "fact_inventory_snapshot.csv",
+      "record_count": 20,
+      "sha256": "cc407a37ee137e427d9a7cd508c4ccd844b402fd6e98dd97a1320ae4e0fba0c3"
+    },
+    "fact_order_item": {
+      "columns": [
+        "order_item_id",
+        "order_id",
+        "product_id",
+        "order_date",
+        "order_status",
+        "quantity",
+        "unit_price",
+        "line_amount"
+      ],
+      "file": "fact_order_item.csv",
+      "record_count": 20,
+      "sha256": "64cb18dfa8eee49175fea9388fec195fbf3031fb7b9927261e9f9781ccb461d3"
+    },
+    "fact_stock_movement": {
+      "columns": [
+        "movement_id",
+        "product_id",
+        "movement_date",
+        "movement_month",
+        "movement_year",
+        "movement_direction",
+        "quantity",
+        "reference_id"
+      ],
+      "file": "fact_stock_movement.csv",
+      "record_count": 20,
+      "sha256": "d407e25d0cfdbc0f436e9acc1e9c9040822684851347a293f553f426404c15b3"
+    }
+  },
+  "deletion_row_counts": {
+    "inventory": 0,
+    "order_items": 0,
+    "orders": 0,
+    "products_materials": 0,
+    "stock_movements": 0
+  },
+  "duration_seconds": 0.55774,
+  "empty_dataset_review": {
+    "empty_datasets": [],
+    "review_note": null,
+    "reviewer": null,
+    "status": "NOT_REQUIRED"
+  },
+  "empty_output_datasets_needing_review": [],
+  "ended_at": "2026-12-13T02:30:37.196095+00:00",
+  "error_code": null,
+  "error_message": null,
+  "event_log": "/root/.hermes/profiles/codie/cache/scratch/smartstock-etl-sample-datasets-20261213-v2/success/stage2_logs_rerun/TRF-b4198754-637f-4134-acf2-bd1cf66173e1/events.jsonl",
+  "extraction_window": "full_snapshot",
+  "fast_moving_min_monthly_quantity": 10,
+  "idempotency_key": "8572352dbf0d91fa68e547b776e38782ac76379a0a70e0995fb512e6c197c48b",
+  "input_row_counts": {
+    "inventory": 20,
+    "order_items": 20,
+    "orders": 20,
+    "products_materials": 20,
+    "stock_movements": 20
+  },
+  "log_directory": "/root/.hermes/profiles/codie/cache/scratch/smartstock-etl-sample-datasets-20261213-v2/success/stage2_logs_rerun/TRF-b4198754-637f-4134-acf2-bd1cf66173e1",
+  "output_manifest": {
+    "agg_annual_stock_in.csv": {
+      "columns": [
+        "movement_year",
+        "product_id",
+        "quantity_in"
+      ],
+      "rows": 20,
+      "sha256": "8a54a10dfb607da528fd5b36e13efe7f4f5450ded17aa32df33752a5c4ef54c2"
+    },
+    "agg_monthly_order_sales.csv": {
+      "columns": [
+        "order_month",
+        "order_count",
+        "sales_amount"
+      ],
+      "rows": 20,
+      "sha256": "2df98443bf9572fb4da56af2f9eea9e6af37244a2874f6929724ab860f98e327"
+    },
+    "agg_monthly_product_demand.csv": {
+      "columns": [
+        "order_month",
+        "product_id",
+        "quantity_sold",
+        "movement_class"
+      ],
+      "rows": 20,
+      "sha256": "0fcf8299d419f3c37d707d04e6306c59ac17ac254ae1b6960c912d778d26c068"
+    },
+    "agg_monthly_product_movement.csv": {
+      "columns": [
+        "movement_month",
+        "product_id",
+        "quantity_in",
+        "quantity_out"
+      ],
+      "rows": 20,
+      "sha256": "5c7742ef3e43af99f589a29f0324971d670b4a42ac7dace5683fd2494ede0705"
+    },
+    "dim_order.csv": {
+      "columns": [
+        "order_id",
+        "customer_id",
+        "order_date",
+        "order_status",
+        "reported_total_amount"
+      ],
+      "rows": 20,
+      "sha256": "2d573cad9fc1f4959076b560b07fd49504a3cec73929ea853d9620f209a96ecc"
+    },
+    "dim_product.csv": {
+      "columns": [
+        "product_id",
+        "product_name",
+        "category",
+        "unit_price",
+        "reorder_level",
+        "product_status",
+        "updated_at"
+      ],
+      "rows": 20,
+      "sha256": "41aac85ab684a43ce2a4aac6573416ff03bec766eb24ceb54fe346f87e23634a"
+    },
+    "exclusion_audit.json": {
+      "columns": [],
+      "rows": 0,
+      "sha256": "37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570"
+    },
+    "fact_inventory_snapshot.csv": {
+      "columns": [
+        "inventory_id",
+        "product_id",
+        "quantity_on_hand",
+        "reorder_level",
+        "last_updated",
+        "stock_level"
+      ],
+      "rows": 20,
+      "sha256": "cc407a37ee137e427d9a7cd508c4ccd844b402fd6e98dd97a1320ae4e0fba0c3"
+    },
+    "fact_order_item.csv": {
+      "columns": [
+        "order_item_id",
+        "order_id",
+        "product_id",
+        "order_date",
+        "order_status",
+        "quantity",
+        "unit_price",
+        "line_amount"
+      ],
+      "rows": 20,
+      "sha256": "64cb18dfa8eee49175fea9388fec195fbf3031fb7b9927261e9f9781ccb461d3"
+    },
+    "fact_stock_movement.csv": {
+      "columns": [
+        "movement_id",
+        "product_id",
+        "movement_date",
+        "movement_month",
+        "movement_year",
+        "movement_direction",
+        "quantity",
+        "reference_id"
+      ],
+      "rows": 20,
+      "sha256": "d407e25d0cfdbc0f436e9acc1e9c9040822684851347a293f553f426404c15b3"
+    },
+    "profile_report.json": {
+      "columns": [],
+      "rows": 100,
+      "sha256": "1c67954f3a527b8c0c29e2e52abf059277aba00befc9336e907baa6f3e8068a3"
+    },
+    "quarantine.csv": {
+      "columns": [
+        "run_id",
+        "parent_run_id",
+        "batch_id",
+        "rejected_at",
+        "table_name",
+        "source_record_id",
+        "rule_id",
+        "rejection_reason"
+      ],
+      "rows": 0,
+      "sha256": "2c5f702b7541d523af36d735fe16f3792e2ba144ba69179a2637a25725489bae"
+    },
+    "validation_report.json": {
+      "columns": [],
+      "rows": 32,
+      "sha256": "9f907b034c28c84f968bd37f3239e7f18b7246302b72f6474a7e440cb540b0fe"
+    }
+  },
+  "parent_run_id": "RUN-SYNTHETIC-ETL-20261213",
+  "records_accepted_insert_or_update": {
+    "inventory": 20,
+    "order_items": 20,
+    "orders": 20,
+    "products_materials": 20,
+    "stock_movements": 20
+  },
+  "records_accepted_unchanged_replay": {
+    "inventory": 0,
+    "order_items": 0,
+    "orders": 0,
+    "products_materials": 0,
+    "stock_movements": 0
+  },
+  "records_duplicates_removed": {
+    "inventory": 0,
+    "order_items": 0,
+    "orders": 0,
+    "products_materials": 0,
+    "stock_movements": 0
+  },
+  "records_excluded": {},
+  "records_modified": {
+    "inventory": 0,
+    "order_items": 0,
+    "orders": 0,
+    "products_materials": 0,
+    "stock_movements": 0
+  },
+  "records_read": {
+    "inventory": 20,
+    "order_items": 20,
+    "orders": 20,
+    "products_materials": 20,
+    "stock_movements": 20
+  },
+  "records_rejected": {
+    "inventory": 0,
+    "order_items": 0,
+    "orders": 0,
+    "products_materials": 0,
+    "stock_movements": 0
+  },
+  "rejection_threshold": 0.01,
+  "rules_applied": {},
+  "run_id": "TRF-b4198754-637f-4134-acf2-bd1cf66173e1",
+  "snapshot_type": "FULL_CUMULATIVE",
+  "source_snapshot_created_at": "2026-12-13T00:00:00Z",
+  "stage2_acceptance_status": "APPROVED",
+  "started_at": "2026-12-13T02:30:36.638355+00:00",
+  "status": "SUCCESS",
+  "transformation_version": "stage2-v5",
+  "validation_results": [
+    {
+      "affected_count": 0,
+      "check_id": "V-02:dim_product",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-03:dim_product",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-02:dim_order",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-03:dim_order",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-02:fact_order_item",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-03:fact_order_item",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-02:fact_inventory_snapshot",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-03:fact_inventory_snapshot",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-02:fact_stock_movement",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-03:fact_stock_movement",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-02:agg_monthly_product_demand",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-03:agg_monthly_product_demand",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-02:agg_monthly_order_sales",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-03:agg_monthly_order_sales",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-02:agg_monthly_product_movement",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-03:agg_monthly_product_movement",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-02:agg_annual_stock_in",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-03:agg_annual_stock_in",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-04",
+      "details": {
+        "aggregates": 0,
+        "inventory": 0,
+        "movement": 0,
+        "order_item": 0
+      },
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-05",
+      "details": {},
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-06",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-07",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-08",
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-09",
+      "details": {
+        "excluded_records": 0,
+        "exclusion_audit_records": 0,
+        "quarantine_records": 0,
+        "rejected_records": 0,
+        "removed_duplicate_records": 0
+      },
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-10",
+      "rejection_rate": 0.0,
+      "result": "PASS",
+      "severity": "REVIEW",
+      "threshold": 0.01
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-11",
+      "difference_total": "0.00",
+      "discrepancy_count": 0,
+      "line_total_sum": "0.00",
+      "reported_total_sum": "0.00",
+      "result": "PASS",
+      "severity": "REVIEW"
+    },
+    {
+      "affected_count": 0,
+      "check_id": "V-12",
+      "empty_datasets": [],
+      "result": "PASS",
+      "review_status": "NOT_REQUIRED",
+      "reviewer": null,
+      "severity": "REVIEW"
+    },
+    {
+      "accepted_insert_or_update_rows": 20,
+      "accepted_unchanged_replay_rows": 0,
+      "affected_count": 0,
+      "check_id": "V-01:products_materials",
+      "input_rows": 20,
+      "rejected_rows": 0,
+      "removed_source_records": 0,
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "accepted_insert_or_update_rows": 20,
+      "accepted_unchanged_replay_rows": 0,
+      "affected_count": 0,
+      "check_id": "V-01:inventory",
+      "input_rows": 20,
+      "rejected_rows": 0,
+      "removed_source_records": 0,
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "accepted_insert_or_update_rows": 20,
+      "accepted_unchanged_replay_rows": 0,
+      "affected_count": 0,
+      "check_id": "V-01:orders",
+      "input_rows": 20,
+      "rejected_rows": 0,
+      "removed_source_records": 0,
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "accepted_insert_or_update_rows": 20,
+      "accepted_unchanged_replay_rows": 0,
+      "affected_count": 0,
+      "check_id": "V-01:order_items",
+      "input_rows": 20,
+      "rejected_rows": 0,
+      "removed_source_records": 0,
+      "result": "PASS",
+      "severity": "CRITICAL"
+    },
+    {
+      "accepted_insert_or_update_rows": 20,
+      "accepted_unchanged_replay_rows": 0,
+      "affected_count": 0,
+      "check_id": "V-01:stock_movements",
+      "input_rows": 20,
+      "rejected_rows": 0,
+      "removed_source_records": 0,
+      "result": "PASS",
+      "severity": "CRITICAL"
+    }
+  ]
+}

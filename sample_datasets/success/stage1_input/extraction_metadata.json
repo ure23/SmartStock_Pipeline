@@ -1,0 +1,15 @@
+{
+  "acceptance_status": "APPROVED",
+  "created_at": "2026-12-13T00:00:00Z",
+  "extracted_row_counts": {
+    "inventory": 20,
+    "order_items": 20,
+    "orders": 20,
+    "products_materials": 20,
+    "stock_movements": 20
+  },
+  "extraction_window": "full_snapshot",
+  "log_ref": "success/stage1_logs/SYNTHETIC-RUN-20261213.json",
+  "pipeline_run_id": "RUN-SYNTHETIC-ETL-20261213",
+  "validation_result": "PASS"
+}

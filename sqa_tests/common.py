@@ -142,7 +142,9 @@ class DatabaseCase(unittest.TestCase):
 
     def transform(self, batch, name='transformed', expected='APPROVED'):
         dest = self.root / name
-        result = run_transformation(batch, dest, self.config_path, self.state)
+        result = run_transformation(
+            batch, dest, self.config_path, self.state, log_dir=self.root / 'stage2-logs'
+        )
         self.assertEqual(result['status'], expected)
         self.assertEqual((dest / 'handover_ready.json').exists(), expected == 'APPROVED')
         return dest

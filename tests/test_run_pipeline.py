@@ -1,3 +1,9 @@
+# Author: Kim Eduard Saludes (project owner; original suite tracked in Git history)
+# Additional test changes: Codie (AI assistant), 2026-12-13
+# Date: 2026-12-13
+# Test Suite: Stage 1 Pipeline
+# Description: Verify orchestration, acceptance gates, and safe watermark advancement.
+
 from __future__ import annotations
 
 import json
@@ -101,6 +107,30 @@ class RunPipelineTests(unittest.TestCase):
         self.assertEqual(manifest["acceptance_status"], "MANUAL REVIEW")
         self.assertEqual(acceptance["validation_warnings"], manifest["validation_warnings"])
         self.assertFalse((self.output / "handover_ready.json").exists())
+
+    def test_empty_source_fails_only_when_rows_are_required_by_the_configured_contract(self) -> None:
+        counts, patches = self._export_patches()
+        with patches[0], patches[1], patches[2], patches[3], patch(
+            "smartstock_pipeline.run_pipeline.validate_outputs", return_value=counts.copy()
+        ), patch("smartstock_pipeline.run_pipeline.connect"):
+            with self.assertRaises(ContractValidationError) as raised:
+                run_pipeline(self.output, required_row_tables=("inventory",))
+
+        self.assertEqual(
+            raised.exception.errors,
+            ("inventory: source returned no records although rows are required by the configured contract",),
+        )
+        self.assertFalse(self.output.exists())
+        self.assertFalse(list(self.root.glob(".handover.stage-*")))
+        metadata = json.loads(next(self.log_dir.glob("*.json")).read_text())
+        self.assertEqual(metadata["validation_result"], "FAIL")
+        self.assertEqual(metadata["validation_errors"], list(raised.exception.errors))
+
+    def test_unknown_required_row_table_is_rejected_before_extraction(self) -> None:
+        with patch("smartstock_pipeline.run_pipeline.extract_products_materials") as extract:
+            with self.assertRaisesRegex(ValueError, "Unknown required-row source table"):
+                run_pipeline(self.output, required_row_tables=("not_a_source_table",))
+        extract.assert_not_called()
 
     def test_extraction_failure_never_publishes_partial_files(self) -> None:
         _, patches = self._export_patches()

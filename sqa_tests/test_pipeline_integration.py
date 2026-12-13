@@ -41,5 +41,6 @@ class PipelineIntegrationTests(DatabaseCase):
         out = self.transform(batch)
         before = digest(out / 'manifest.json')
         with self.assertRaises(TransformationError):
-            run_transformation(batch,out,self.config_path,self.state)
+            run_transformation(batch, out, self.config_path, self.state,
+                               log_dir=self.root / 'stage2-logs')
         self.assertEqual(digest(out / 'manifest.json'),before)

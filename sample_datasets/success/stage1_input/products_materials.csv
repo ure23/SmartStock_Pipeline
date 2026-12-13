@@ -1,0 +1,21 @@
+product_id,product_name,category,unit_price,reorder_level,status,updated_at
+1,Synthetic Product 01,Synthetic Category A,10.00,5,active,2026-01-01 09:00:00
+2,Synthetic Product 02,Synthetic Category B,10.50,5,active,2026-01-01 09:00:00
+3,Synthetic Product 03,Synthetic Category A,11.00,5,active,2026-01-01 09:00:00
+4,Synthetic Product 04,Synthetic Category B,11.50,5,active,2026-01-01 09:00:00
+5,Synthetic Product 05,Synthetic Category A,12.00,5,active,2026-01-01 09:00:00
+6,Synthetic Product 06,Synthetic Category B,12.50,5,active,2026-01-01 09:00:00
+7,Synthetic Product 07,Synthetic Category A,13.00,5,active,2026-01-01 09:00:00
+8,Synthetic Product 08,Synthetic Category B,13.50,5,active,2026-01-01 09:00:00
+9,Synthetic Product 09,Synthetic Category A,14.00,5,active,2026-01-01 09:00:00
+10,Synthetic Product 10,Synthetic Category B,14.50,5,active,2026-01-01 09:00:00
+11,Synthetic Product 11,Synthetic Category A,15.00,5,active,2026-01-01 09:00:00
+12,Synthetic Product 12,Synthetic Category B,15.50,5,active,2026-01-01 09:00:00
+13,Synthetic Product 13,Synthetic Category A,16.00,5,active,2026-01-01 09:00:00
+14,Synthetic Product 14,Synthetic Category B,16.50,5,active,2026-01-01 09:00:00
+15,Synthetic Product 15,Synthetic Category A,17.00,5,active,2026-01-01 09:00:00
+16,Synthetic Product 16,Synthetic Category B,17.50,5,active,2026-01-01 09:00:00
+17,Synthetic Product 17,Synthetic Category A,18.00,5,active,2026-01-01 09:00:00
+18,Synthetic Product 18,Synthetic Category B,18.50,5,active,2026-01-01 09:00:00
+19,Synthetic Product 19,Synthetic Category A,19.00,5,active,2026-01-01 09:00:00
+20,Synthetic Product 20,Synthetic Category B,19.50,5,active,2026-01-01 09:00:00

@@ -1,0 +1,16 @@
+{
+  "eligible_sales_statuses": [
+    "DELIVERED"
+  ],
+  "fast_moving_min_monthly_quantity": 10,
+  "movement_type_map": {
+    "inbound": "IN",
+    "outbound": "OUT"
+  },
+  "order_status_map": {
+    "delivered": "DELIVERED"
+  },
+  "rejection_threshold": 0.01,
+  "reporting_timezone": "Asia/Manila",
+  "source_timezone": "Asia/Manila"
+}

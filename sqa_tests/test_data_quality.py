@@ -43,7 +43,8 @@ class DataQualityTests(DatabaseCase):
         (batch / 'handover_ready.json').unlink()
         out = self.root / 'denied'
         with self.assertRaises(TransformationError):
-            run_transformation(batch,out,self.config_path,self.state)
+            run_transformation(batch, out, self.config_path, self.state,
+                               log_dir=self.root / 'stage2-logs')
         self.assertFalse(out.exists())
 
     def test_Q006_manifest_count_mismatch_blocks_transformation(self):
@@ -55,7 +56,8 @@ class DataQualityTests(DatabaseCase):
         write_json(path,m)
         out = self.root / 'denied'
         with self.assertRaises(TransformationError):
-            run_transformation(batch,out,self.config_path,self.state)
+            run_transformation(batch, out, self.config_path, self.state,
+                               log_dir=self.root / 'stage2-logs')
         self.assertFalse(out.exists())
 
     def test_Q007_quarantine_negative_price_and_hold_batch(self):

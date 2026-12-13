@@ -50,12 +50,15 @@ class PipelineCliTests(unittest.TestCase):
                 result = cli.main([
                     "run", "--mode", "full-snapshot", "--output-dir", str(handover),
                     "--transform-output-dir", str(transformed), "--config", "/private/config.json",
-                    "--state-dir", "/private/state",
+                    "--state-dir", "/private/state", "--transform-log-dir", "/private/transform-logs",
                 ])
 
             self.assertEqual(result, 0)
             extract_mock.assert_called_once_with(handover)
-            transform_mock.assert_called_once_with(str(handover), str(transformed), "/private/config.json", "/private/state")
+            transform_mock.assert_called_once_with(
+                str(handover), str(transformed), "/private/config.json", "/private/state",
+                log_dir="/private/transform-logs",
+            )
 
     def test_manual_review_holds_pipeline_without_running_transform(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -70,7 +73,7 @@ class PipelineCliTests(unittest.TestCase):
                 result = cli.main([
                     "run", "--mode", "full-snapshot", "--output-dir", str(handover),
                     "--transform-output-dir", str(Path(temp) / "stage2"), "--config", "/private/config.json",
-                    "--state-dir", "/private/state",
+                    "--state-dir", "/private/state", "--transform-log-dir", "/private/transform-logs",
                 ])
 
             self.assertEqual(result, 2)
@@ -111,9 +114,13 @@ class PipelineCliTests(unittest.TestCase):
             result = cli.main([
                 "transform", "--input-dir", "/private/input", "--output-dir", "/private/output",
                 "--config", "/private/config.json", "--state-dir", "/private/state",
+                "--log-dir", "/private/transform-logs",
             ])
         self.assertEqual(result, 0)
-        runner.assert_called_once_with("/private/input", "/private/output", "/private/config.json", "/private/state")
+        runner.assert_called_once_with(
+            "/private/input", "/private/output", "/private/config.json", "/private/state",
+            log_dir="/private/transform-logs",
+        )
 
 
 if __name__ == "__main__":

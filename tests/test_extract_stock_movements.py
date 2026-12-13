@@ -1,3 +1,9 @@
+# Author: Kim Eduard Saludes (project owner; original suite tracked in Git history)
+# Additional test changes: Codie (AI assistant), 2026-12-13
+# Date: 2026-12-13
+# Test Suite: Stock Movement Extraction
+# Description: Verify movement extraction, type validation, and deletion tracking.
+
 from __future__ import annotations
 
 import csv

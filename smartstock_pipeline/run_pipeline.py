@@ -50,6 +50,8 @@ class PipelineError(RuntimeError):
 def run_pipeline(
     output_dir: str | Path,
     config: DatabaseConfig | None = None,
+    *,
+    required_row_tables: Sequence[str] = (),
 ) -> dict[str, int]:
     """Export, validate, and atomically publish a complete five-CSV snapshot.
 
@@ -65,6 +67,9 @@ def run_pipeline(
     destination = parent.resolve() / requested.name
     if destination.exists() or destination.is_symlink():
         raise PipelineError("Output directory already exists; refusing to overwrite it")
+    unknown_required_tables = sorted(set(required_row_tables) - set(CONTRACTS))
+    if unknown_required_tables:
+        raise ValueError("Unknown required-row source table(s): " + ", ".join(unknown_required_tables))
 
     stage = Path(tempfile.mkdtemp(prefix=f".{destination.name}.stage-", dir=parent))
     published = False
@@ -115,6 +120,19 @@ def run_pipeline(
                     f"{table}: exporter count does not match validated CSV count"
                     for table in CONTRACTS
                     if counts[table] != validated_counts[table]
+                ]
+                run.record_validation_errors(errors)
+                run.record_validation_warnings(validation_warnings)
+                raise ContractValidationError(errors, validated_counts)
+
+            empty_required_tables = sorted(
+                table_name for table_name in set(required_row_tables)
+                if validated_counts[table_name] == 0
+            )
+            if empty_required_tables:
+                errors = [
+                    f"{table_name}: source returned no records although rows are required by the configured contract"
+                    for table_name in empty_required_tables
                 ]
                 run.record_validation_errors(errors)
                 run.record_validation_warnings(validation_warnings)
@@ -184,13 +202,20 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="New destination directory for the five CSVs; existing directories are never overwritten.",
     )
+    parser.add_argument(
+        "--require-rows",
+        action="append",
+        choices=tuple(CONTRACTS),
+        default=[],
+        help="Require at least one row for this source table; use only when the source contract explicitly requires records.",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
-        counts = run_pipeline(args.output_dir)
+        counts = run_pipeline(args.output_dir, required_row_tables=args.require_rows)
     except Exception as exc:
         print(f"Pipeline failed: {safe_error_summary(exc)}", file=sys.stderr)
         return 1

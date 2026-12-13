@@ -15,7 +15,7 @@ import sys
 import tempfile
 import uuid
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -27,9 +27,11 @@ from smartstock_pipeline.db import DatabaseConfig, connect
 from smartstock_pipeline.acceptance import review_batch
 from smartstock_pipeline.incremental_pipeline import IncrementalPipelineError, run_incremental_pipeline
 from smartstock_pipeline.validate_contract import CONTRACTS
+from smartstock_pipeline.load_pipeline import DATASETS, load_pipeline
+from smartstock_pipeline.transform import run_transformation
 
 DATABASE_PREFIX = "smartstock_pipeline_test_"
-ENV_FILE = ROOT / ".env"
+ENV_FILE = Path(os.environ.get("SMARTSTOCK_TEST_ENV_FILE", ROOT / ".env"))
 
 
 def _load_settings(path: Path) -> tuple[DatabaseConfig, str]:
@@ -141,6 +143,17 @@ def _assert_batch(
 
 def main() -> None:
     app_base, admin_password = _load_settings(ENV_FILE)
+    raw_storage_paths = os.environ.get("SMARTSTOCK_TEST_STORAGE_PATHS", "")
+    storage_check_paths = [Path(item) for item in raw_storage_paths.split(os.pathsep) if item]
+    try:
+        minimum_free_bytes = int(os.environ.get("SMARTSTOCK_TEST_MIN_FREE_BYTES", "0"))
+    except ValueError as exc:
+        raise RuntimeError("SMARTSTOCK_TEST_MIN_FREE_BYTES must be a positive integer") from exc
+    if not storage_check_paths or minimum_free_bytes <= 0:
+        raise RuntimeError(
+            "Set SMARTSTOCK_TEST_STORAGE_PATHS and a positive SMARTSTOCK_TEST_MIN_FREE_BYTES "
+            "for the disposable PostgreSQL target filesystem"
+        )
     database_name = DATABASE_PREFIX + uuid.uuid4().hex[:12]
     app_config = DatabaseConfig(
         app_base.host,
@@ -203,6 +216,57 @@ def main() -> None:
         unchanged_counts = _assert_batch(output_root / "batch-unchanged", baseline=False)
         assert all(count == 0 for count in unchanged_counts.values())
         assert all(count == 0 for count in _counts(unchanged, "deleted_counts").values())
+
+        # Exercise the actual Stage 1 baseline package through Stage 2 and Stage 3.
+        stage2_config_path = output_root / "stage2-config.json"
+        stage2_config_path.write_text(
+            json.dumps({
+                "reporting_timezone": "Asia/Manila",
+                "source_timezone": "Asia/Manila",
+                "order_status_map": {"OPEN": "OPEN"},
+                "eligible_sales_statuses": ["OPEN"],
+                "movement_type_map": {"IN": "IN"},
+            }),
+            encoding="utf-8",
+        )
+        os.chmod(stage2_config_path, 0o600)
+        stage2_output = output_root / "stage2-output"
+        stage2_result = run_transformation(
+            output_root / "batch-baseline", stage2_output, stage2_config_path,
+            output_root / "stage2-state", log_dir=output_root / "stage2-logs",
+        )
+        assert stage2_result["status"] == "APPROVED"
+        stage2_manifest = json.loads((stage2_output / "manifest.json").read_text(encoding="utf-8"))
+        expected_warehouse_counts = {
+            name: entry["record_count"] for name, entry in stage2_manifest["datasets"].items()
+        }
+        assert set(expected_warehouse_counts) == {dataset.name for dataset in DATASETS}
+        with connect(app_config) as database:
+            schema_sql = (ROOT / "db" / "warehouse_schema.sql").read_text(encoding="utf-8")
+            database.execute(cast(Any, schema_sql), prepare=False)
+        stage3_result = load_pipeline(
+            stage2_output,
+            config=app_config,
+            storage_check_paths=storage_check_paths,
+            minimum_free_bytes=minimum_free_bytes,
+            log_dir=output_root / "stage3-load-logs",
+        )
+        assert stage3_result["status"] == "SUCCESS"
+        assert stage3_result["records_loaded"] == expected_warehouse_counts
+        with connect(app_config) as database:
+            for dataset in DATASETS:
+                actual_count_row = database.execute(
+                    sql.SQL("SELECT COUNT(*) FROM warehouse.{}").format(sql.Identifier(dataset.name))
+                ).fetchone()
+                assert actual_count_row is not None
+                assert actual_count_row[0] == expected_warehouse_counts[dataset.name]
+            audit_row = database.execute(
+                "SELECT status FROM pipeline_audit.load_runs WHERE load_run_id = %s",
+                (stage3_result["run_id"],),
+            ).fetchone()
+            assert audit_row is not None
+            assert audit_row[0] == "SUCCESS"
+        print("synthetic_actual_stage1_extraction_to_stage3_warehouse_readback=PASS")
 
         with connect(app_config) as database:
             watermark_before_review = database.execute(

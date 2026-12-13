@@ -352,6 +352,27 @@ def validate_handover(input_dir: Path) -> tuple[dict[str, Any], dict[str, Path],
         paths[name] = path
         counts[name] = count
 
+    empty_datasets = sorted(name for name, count in counts.items() if count == 0)
+    review = manifest.get("empty_dataset_review")
+    if (manifest.get("empty_output_datasets_needing_review") != empty_datasets
+            or acceptance.get("empty_output_datasets_needing_review") != empty_datasets
+            or not isinstance(review, dict)
+            or acceptance.get("empty_dataset_review") != review
+            or review.get("empty_datasets") != empty_datasets):
+        raise LoadError("Empty-dataset review does not match the staged output counts (L-PRE-11)")
+    if empty_datasets:
+        reviewer = review.get("reviewer")
+        note = review.get("review_note")
+        if (review.get("status") != "REVIEWED"
+                or review.get("acknowledged_empty_datasets") != empty_datasets
+                or not isinstance(reviewer, str) or not reviewer.strip() or len(reviewer) > 100
+                or not isinstance(note, str) or not note.strip() or len(note) > 500
+                or not all(char.isprintable() for char in reviewer + note)):
+            raise LoadError("Every zero-row output dataset requires explicit reviewer acknowledgment (L-PRE-11)")
+    elif (review.get("status") != "NOT_REQUIRED" or review.get("reviewer") is not None
+          or review.get("review_note") is not None):
+        raise LoadError("Empty-dataset review metadata is unexpected for a non-empty handover (L-PRE-11)")
+
     manifest_digest = _sha256(manifest_path)
     if acceptance.get("manifest_sha256") not in (None, manifest_digest):
         raise LoadError("Acceptance manifest_sha256 does not match manifest")
@@ -603,7 +624,7 @@ def _assert_permissions(cursor: psycopg.Cursor[Any]) -> None:
             raise LoadError(f"Loader lacks required {label} permission")
     for dataset in DATASETS:
         table_name = "warehouse." + dataset.name
-        for privilege in ("SELECT", "INSERT", "DELETE"):
+        for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
             if not cursor.execute("SELECT has_table_privilege(current_user, %s, %s)",
                                   (table_name, privilege)).fetchone()[0]:
                 raise LoadError(f"Loader lacks required warehouse {privilege} permission")
@@ -629,35 +650,71 @@ def _change_counts(cursor: psycopg.Cursor[Any], dataset: Dataset, incoming: int)
         sql.SQL("SELECT COUNT(*) FROM {} target JOIN {} staged ON {}").format(target, stage, join)
     ).fetchone()[0]
     previous = cursor.execute(sql.SQL("SELECT COUNT(*) FROM {}").format(target)).fetchone()[0]
-    non_keys = [column for column in dataset.columns if column not in dataset.primary_key]
-    if non_keys:
-        changed = sql.SQL(" OR ").join(
-            sql.SQL("target.{} IS DISTINCT FROM staged.{}").format(sql.Identifier(column), sql.Identifier(column))
-            for column in non_keys
-        )
-        updated = cursor.execute(
-            sql.SQL("SELECT COUNT(*) FROM {} target JOIN {} staged ON {} WHERE {}").format(
-                target, stage, join, changed
-            )
-        ).fetchone()[0]
-    else:
-        updated = 0
+    # Every matched key is updated on a committed full snapshot so batch_id and
+    # loaded_at identify the latest snapshot that reconciled the row.
+    updated = matched
     return {"records_inserted": incoming - matched,
             "records_updated": updated,
             "records_deleted": previous - matched}
 
 
+def _delete_missing_staged_dataset(cursor: psycopg.Cursor[Any], dataset: Dataset) -> int:
+    """Remove only target keys absent from the complete staged snapshot."""
+    join = sql.SQL(" AND ").join(
+        sql.SQL("target.{} = staged.{}").format(sql.Identifier(key), sql.Identifier(key))
+        for key in dataset.primary_key
+    )
+    cursor.execute(sql.SQL(
+        "DELETE FROM warehouse.{} AS target WHERE NOT EXISTS "
+        "(SELECT 1 FROM {} AS staged WHERE {})"
+    ).format(sql.Identifier(dataset.name), sql.Identifier("stage_" + dataset.name), join))
+    return cursor.rowcount
+
+
+def _update_staged_dataset(cursor: psycopg.Cursor[Any], dataset: Dataset, batch_id: str) -> int:
+    """Refresh matched snapshot rows in place, without inserting existing keys."""
+    join = sql.SQL(" AND ").join(
+        sql.SQL("target.{} = staged.{}").format(sql.Identifier(key), sql.Identifier(key))
+        for key in dataset.primary_key
+    )
+    assignments = [
+        sql.SQL("{} = staged.{}").format(sql.Identifier(column), sql.Identifier(column))
+        for column in dataset.columns if column not in dataset.primary_key
+    ]
+    assignments.extend((
+        sql.SQL("batch_id = %s"),
+        sql.SQL("loaded_at = CURRENT_TIMESTAMP"),
+    ))
+    cursor.execute(sql.SQL(
+        "UPDATE warehouse.{} AS target SET {} FROM {} AS staged WHERE {}"
+    ).format(
+        sql.Identifier(dataset.name), sql.SQL(", ").join(assignments),
+        sql.Identifier("stage_" + dataset.name), join,
+    ), (batch_id,))
+    return cursor.rowcount
+
+
 def _insert_staged_dataset(cursor: psycopg.Cursor[Any], dataset: Dataset, batch_id: str) -> int:
-    """Insert one validated staging table into its full-snapshot target."""
+    """Insert only staged keys not already present in the target."""
     target_cols = sql.SQL(", ").join(
         [*(sql.Identifier(column) for column in dataset.columns),
          sql.Identifier("batch_id"), sql.Identifier("loaded_at")]
     )
-    select_cols = sql.SQL(", ").join(sql.Identifier(column) for column in dataset.columns)
+    select_cols = sql.SQL(", ").join(
+        sql.SQL("staged.{}").format(sql.Identifier(column)) for column in dataset.columns
+    )
+    join = sql.SQL(" AND ").join(
+        sql.SQL("target.{} = staged.{}").format(sql.Identifier(key), sql.Identifier(key))
+        for key in dataset.primary_key
+    )
     cursor.execute(
-        sql.SQL("INSERT INTO warehouse.{} ({}) SELECT {}, %s, CURRENT_TIMESTAMP FROM {}").format(
+        sql.SQL(
+            "INSERT INTO warehouse.{} ({}) SELECT {}, %s, CURRENT_TIMESTAMP "
+            "FROM {} AS staged WHERE NOT EXISTS "
+            "(SELECT 1 FROM warehouse.{} AS target WHERE {})"
+        ).format(
             sql.Identifier(dataset.name), target_cols, select_cols,
-            sql.Identifier("stage_" + dataset.name),
+            sql.Identifier("stage_" + dataset.name), sql.Identifier(dataset.name), join,
         ),
         (batch_id,),
     )
@@ -864,7 +921,13 @@ def _load_pipeline_attempt(
     started_clock = time.monotonic()
     connection = connect(config)
     run_registered = False
+    empty_datasets = sorted(name for name, count in counts.items() if count == 0)
     report: list[dict[str, Any]] = [storage_report] if storage_report is not None else []
+    report.append({
+        "check_id": "L-PRE-11", "severity": "CRITICAL", "result": "PASS",
+        "empty_datasets": empty_datasets,
+        "reviewer": manifest["empty_dataset_review"].get("reviewer"),
+    })
     rows_written: dict[str, int] = {}
     try:
         # Persist STARTED independently so the load transaction can roll back
@@ -970,14 +1033,20 @@ def _load_pipeline_attempt(
                     ])
 
                     changes = {dataset.name: _change_counts(cursor, dataset, counts[dataset.name]) for dataset in DATASETS}
-                    for dataset in reversed(DATASETS[2:]):
-                        cursor.execute(sql.SQL("DELETE FROM warehouse.{}").format(sql.Identifier(dataset.name)))
-                    for name in ("dim_product", "dim_order"):
-                        cursor.execute(sql.SQL("DELETE FROM warehouse.{}").format(sql.Identifier(name)))
+                    for dataset in reversed(DATASETS):
+                        deleted = _delete_missing_staged_dataset(cursor, dataset)
+                        if deleted != changes[dataset.name]["records_deleted"]:
+                            raise LoadError(f"Delete count mismatch for {dataset.name}")
                     for dataset in DATASETS:
-                        rows_written[dataset.name] = _insert_staged_dataset(cursor, dataset, batch_id)
-                        if rows_written[dataset.name] != counts[dataset.name]:
+                        updated = _update_staged_dataset(cursor, dataset, batch_id)
+                        inserted = _insert_staged_dataset(cursor, dataset, batch_id)
+                        if updated != changes[dataset.name]["records_updated"]:
+                            raise LoadError(f"Update count mismatch for {dataset.name}")
+                        if inserted != changes[dataset.name]["records_inserted"]:
                             raise LoadError(f"Insert count mismatch for {dataset.name}")
+                        rows_written[dataset.name] = updated + inserted
+                        if rows_written[dataset.name] != counts[dataset.name]:
+                            raise LoadError(f"Snapshot reconciliation count mismatch for {dataset.name}")
                         actual = cursor.execute(sql.SQL("SELECT COUNT(*) FROM warehouse.{}").format(
                             sql.Identifier(dataset.name))).fetchone()[0]
                         if actual != counts[dataset.name]:

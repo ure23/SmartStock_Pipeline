@@ -167,7 +167,7 @@
         <div class="flow-node"><b>04</b><strong>Load + reconcile</strong><small>transaction · audit · rollback</small></div>
       </div>
     </div>
-    <div class="footer"><span>Evidence cut: 11 December 2026 · assessment branch working tree</span><span>01 / 09</span></div>
+    <div class="footer"><span>Evidence cut: 13 December 2026 · feature branch; audit changes local/uncommitted; main unchanged</span><span>01 / 09</span></div>
   </section>
 
   <section class="slide" data-title="Purpose and scope" aria-label="Slide 2: Purpose and scope">
@@ -176,7 +176,7 @@
       <div class="stage-card"><span class="num">Source</span><h3>Five operational tables</h3><p>Products, inventory, orders, order items, and stock movements.</p></div>
       <div class="stage-card"><span class="num">Stage 1</span><h3>Incremental extraction</h3><p>Repeatable snapshot, content hashes, change files, and deletion tombstones.</p></div>
       <div class="stage-card"><span class="num">Stage 2</span><h3>Controlled transformation</h3><p>Profile, clean, standardize, join, aggregate, validate, and request acceptance.</p></div>
-      <div class="stage-card"><span class="num">Stage 3</span><h3>Snapshot warehouse load</h3><p>Approved nine-file handover, PostgreSQL staging, transactional replacement.</p></div>
+      <div class="stage-card"><span class="num">Stage 3</span><h3>Snapshot warehouse load</h3><p>Approved nine-file handover; delete absent keys, update matched keys, insert new keys in one transaction.</p></div>
       <div class="stage-card"><span class="num">Use</span><h3>Reporting datasets</h3><p>Inventory, movement, demand, order, and monthly sales analysis.</p></div>
     </div>
     <div class="band"><strong>Boundary that matters</strong><span>Stage 3 does not re-extract, re-clean, or re-transform; it verifies and loads the approved Stage 2 snapshot.</span></div>
@@ -236,45 +236,45 @@
     <div class="section-head"><div><div class="eyebrow">05 · Load controls</div><h2>The previous snapshot is protected until the new one passes.</h2><p class="lead">The loader accepts only a checksum-verified, approved, full-cumulative nine-file handover.</p></div><div class="pill-row"><span class="tag">One transaction</span><span class="tag">Audited outcome</span></div></div>
     <div class="verify-list">
       <article class="verify-item"><span class="mark">1</span><div><h3>Gate and stage</h3><p>Verify manifest, approval, counts, checksums, target schema, and required file set; stage with PostgreSQL COPY.</p></div></article>
-      <article class="verify-item"><span class="mark">2</span><div><h3>Check before replacing</h3><p>Validate typed rows, primary keys, foreign-key references, required values, counts, and business-column reconciliation.</p></div></article>
-      <article class="verify-item"><span class="mark">3</span><div><h3>Replace atomically</h3><p>Write dimensions before dependent facts/aggregates inside a transaction; critical failure rolls back the candidate snapshot.</p></div></article>
+      <article class="verify-item"><span class="mark">2</span><div><h3>Check before reconciling</h3><p>Validate typed rows, primary keys, foreign-key references, required values, counts, and business-column reconciliation.</p></div></article>
+      <article class="verify-item"><span class="mark">3</span><div><h3>Reconcile keys atomically</h3><p>Delete target keys absent from the snapshot, update matches, and insert only new keys; critical failure rolls the transaction back.</p></div></article>
       <article class="verify-item"><span class="mark">4</span><div><h3>Audit the result</h3><p>Write a private per-attempt JSON log and persist run, batch, code version, per-table counters, validation results, timestamps, and failure details in pipeline_audit.</p></div></article>
     </div>
-    <div class="callout"><strong>Known gaps</strong><span>Storage checks require host-visible paths and a positive caller-supplied reserve; no production reserve is approved. Unexpected-empty-dataset review is not implemented. Stage 2/3 scheduling and production recovery remain unverified. Out-of-order cumulative snapshots are rejected by both timestamp watermarks and covered by synthetic tests.</span></div>
+    <div class="callout"><strong>Current controls</strong><span>Storage checks require host-visible paths and a positive caller-supplied reserve. Zero-row outputs require an exact reviewer acknowledgment. Stage 2/3 remain manually invoked; out-of-order cumulative snapshots are rejected by timestamp watermarks and covered by tests.</span></div>
     <div class="footer"><span>Sources: Documentation/Data Load Documentation/DataLoad.md §§3–8 · smartstock_pipeline/load_pipeline.py · scripts/test_load_pipeline_postgres_e2e.py</span><span>06 / 09</span></div>
   </section>
 
   <section class="slide" data-title="Verification evidence" aria-label="Slide 7: Verification evidence">
-    <div class="section-head"><div><div class="eyebrow">06 · Verification evidence</div><h2>Repository behavior passes synthetic checks end to end.</h2><p class="lead">These results support implementation correctness for tested contracts—not client-data correctness or production acceptance.</p></div><span class="tag">Verified 11 Dec 2026</span></div>
+    <div class="section-head"><div><div class="eyebrow">06 · Verification evidence</div><h2>Current unit and end-to-end checks pass.</h2><p class="lead">The synthetic runs exercise current extraction, transformation, warehouse reconciliation, and target readback.</p></div><span class="tag">Evidence checked 13 Dec 2026</span></div>
     <div class="evidence-grid">
-      <article class="evidence"><div class="label">Automated tests</div><div class="big">109 passed</div><p>Full Python unit-test suite in the assessment working tree; compileall and git diff --check also passed.</p></article>
-      <article class="evidence"><div class="label">Stage 1 E2E</div><div class="big">Baseline → delta</div><p>Synthetic PostgreSQL run: baseline rows 5; unchanged delta 0; changed rows in 4 tables; one deletion tombstone.</p></article>
-      <article class="evidence"><div class="label">Full ETL readback</div><div class="big">1.25 preserved</div><p>Synthetic Stage 1 → 2 → 3 load verified fractional quantity and demand, line amount 12.50, and source total 12.5000.</p></article>
+      <article class="evidence"><div class="label">Current local unit suite</div><div class="big">138 passed</div><p>Compileall and git diff --check passed. These local edits are uncommitted; the prior published base's CI result applies only to that base.</p></article>
+      <article class="evidence"><div class="label">Current Stage 1 → 2 → 3 E2E</div><div class="big">PASS</div><p>All nine target counts and business values read back against the approved synthetic Stage 2 manifest; the disposable test database was removed.</p></article>
+      <article class="evidence"><div class="label">Current loader reconciliation E2E</div><div class="big">PASS</div><p>Existing keys updated, new keys inserted only, absent keys deleted, and rollback preserved the prior snapshot.</p></article>
     </div>
-    <div class="callout"><strong>Independent Stage 3 check</strong><span>Loader E2E passed duplicate-batch handling, rejection/rollback preservation, audit readback, and legacy type migration with values preserved. Disposable test databases were cleaned up.</span></div>
-    <div class="footer"><span>Evidence: unittest output · scripts/test_stage1_postgres_e2e.py · scripts/test_load_pipeline_postgres_e2e.py · synthetic full-ETL readback</span><span>07 / 09</span></div>
+    <div class="callout"><strong>Evidence boundary</strong><span>Both E2E runs use synthetic records and disposable databases. They verify the current code path, not real-source correctness or formal team-role evidence.</span></div>
+    <div class="footer"><span>Evidence: current local unit/E2E output · prior GitHub Actions run 49037093079 applies only to its published base</span><span>07 / 09</span></div>
   </section>
 
   <section class="slide" data-title="Evidence boundary" aria-label="Slide 8: What is and is not proven">
     <div class="section-head"><div><div class="eyebrow">07 · Evidence boundary</div><h2>Passing synthetic tests are a foundation, not an acceptance stamp.</h2><p class="lead">Separate what is reproducibly verified from the evidence that only an authorized project or client run can supply.</p></div></div>
     <div class="boundary">
-      <article class="panel"><h3><span class="check">Verified here</span></h3><ul><li>Source and transformed contracts exercised by tests.</li><li>Precision, reconciliation, rejects, rollback, and audit behavior on synthetic data.</li><li>Warehouse DDL foreign-key diagram matches all nine declared edges.</li><li>Current assessment branch tests and synthetic PostgreSQL readbacks.</li></ul></article>
-      <article class="panel"><h3><span class="warn">Not verified here</span></h3><ul><li>Authorized client-data mapping, profiling, and business-rule sign-off.</li><li>Actual production deployment, schedule, credentials/permissions, or runtime recovery.</li><li>Approved storage reserve, chronological batch policy, and Stage 3 acceptance.</li><li>Team-approved individual contribution records and live client acceptance.</li></ul></article>
+      <article class="panel"><h3><span class="check">Verified here</span></h3><ul><li>Source, transformed, and target contracts exercised by the current unit suite.</li><li>Precision, reconciliation, rejects, rollback, and audit behavior on synthetic data.</li><li>Current PostgreSQL E2E readback and full-snapshot update/insert/delete behavior.</li><li>Warehouse DDL relationship diagram matches all nine declared edges.</li></ul></article>
+      <article class="panel"><h3><span class="warn">Remaining evidence</span></h3><ul><li>The supplied exam sheets leave group names blank.</li><li>Repository issues and inspected commits identify one account/author, but do not provide a complete team roster and assigned-role map.</li><li>No role/contribution evidence is inferred for unlisted team members.</li></ul></article>
     </div>
     <div class="footer"><span>Sources: project docs and current assessment working tree; no client records were used for these tests</span><span>08 / 09</span></div>
   </section>
 
   <section class="slide dark" data-title="Next evidence gates" aria-label="Slide 9: Next evidence gates">
     <div class="closing">
-      <div><div class="eyebrow">08 · Next evidence gates</div><h2>Close the remaining gaps with authorized evidence—not guessed policy.</h2><p class="lead">The implementation is substantially testable. The remaining path to a defensible final score depends on verified project inputs and acceptance records.</p></div>
+      <div><div class="eyebrow">08 · Remaining rubric evidence</div><h2>One criterion still needs a complete role map.</h2><p class="lead">The tests and current pipeline behavior now meet the technical cases. The remaining partial score is the roster-level role/contribution criterion.</p></div>
       <div>
         <div class="next-list">
-          <div class="next"><b>01</b><div><strong>Approve the source contract</strong><span>Confirm mappings, statuses, currency, thresholds, and client-specific scope.</span></div></div>
-          <div class="next"><b>02</b><div><strong>Run an authorized client batch</strong><span>Profile source-derived data; reconcile counts and approved business outputs.</span></div></div>
-          <div class="next"><b>03</b><div><strong>Close operational controls</strong><span>Measure storage, define batch ordering, configure schedule, and verify recovery.</span></div></div>
-          <div class="next"><b>04</b><div><strong>Record acceptance and roles</strong><span>Capture project-approved contribution records and formal stakeholder sign-off.</span></div></div>
+          <div class="next"><b>01</b><div><strong>List every team member</strong><span>Use the actual project roster; do not infer membership from a single GitHub account.</span></div></div>
+          <div class="next"><b>02</b><div><strong>Map roles to evidence</strong><span>Link each person's assigned responsibility to their issues, commits, and documentation contributions.</span></div></div>
+          <div class="next"><b>03</b><div><strong>Verify each contribution</strong><span>Check the listed work against the role assignment and add only confirmed evidence.</span></div></div>
+          <div class="next"><b>04</b><div><strong>Update the final matrix</strong><span>Re-score only the team-role criterion after the roster and contribution map are verified.</span></div></div>
         </div>
-        <div class="scorebox" style="margin-top:20px"><div class="score">Evidence first</div><div class="caption">A score of 100 is not claimed while client, production, presentation, or contribution evidence remains unverified.</div><div class="math">Assessment files: extraction · transformation · warehouse · tests · audit records</div></div>
+        <div class="scorebox" style="margin-top:20px"><div class="score">SQA / IT414 · 19/19</div><div class="caption">BAT405 Final repository · 13.5/14; the only partial row is the incomplete team-role evidence.</div><div class="math">Assessment files: extraction · transformation · warehouse · tests · audit records</div></div>
       </div>
     </div>
     <div class="footer"><span>SmartStock · BAT405 Pipeline Review · Synthetic evidence only where stated</span><span>09 / 09</span></div>

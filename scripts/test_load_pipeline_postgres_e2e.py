@@ -39,6 +39,7 @@ def read_env(path: Path) -> dict[str, str]:
 def make_handover(
     path: Path, *, label: str, orphan: bool = False, invalid_price: bool = False,
     duplicate_product: bool = False,
+    include_new_product: bool = False,
     source_snapshot_created_at: str | None = None,
 ) -> None:
     path.mkdir(mode=0o700)
@@ -72,6 +73,10 @@ def make_handover(
         "agg_monthly_product_movement": [],
         "agg_annual_stock_in": [],
     }
+    if include_new_product:
+        rows["dim_product"].append(
+            [3, f"Synthetic new {label}", "Demo", "4.25", 2, "active", "2026-01-02 00:00:00"]
+        )
     if duplicate_product:
         rows["dim_product"].append([1, f"Synthetic duplicate {label}", "Demo", "2.50", 3, "active", "2026-01-01 00:00:00"])
     for dataset in DATASETS:
@@ -87,6 +92,18 @@ def make_handover(
             "record_count": len(rows[dataset.name]),
             "sha256": hashlib.sha256(output.read_bytes()).hexdigest(),
         }
+    empty_datasets = sorted(name for name, dataset_rows in rows.items() if not dataset_rows)
+    empty_review = {
+        "status": "REVIEWED" if empty_datasets else "NOT_REQUIRED",
+        "empty_datasets": empty_datasets,
+        "acknowledged_empty_datasets": empty_datasets,
+        "reviewer": "synthetic-e2e-reviewer" if empty_datasets else None,
+        "review_note": "Synthetic E2E fixture acknowledges declared zero-row outputs." if empty_datasets else None,
+        "invalid_dataset_names": [],
+        "duplicate_acknowledgments": False,
+    }
+    manifest["empty_output_datasets_needing_review"] = empty_datasets
+    manifest["empty_dataset_review"] = empty_review
     manifest_path = path / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, sort_keys=True), encoding="utf-8")
     (path / "acceptance.json").write_text(json.dumps({
@@ -94,6 +111,8 @@ def make_handover(
         "run_id": manifest["run_id"],
         "batch_id": manifest["batch_id"],
         "manifest_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(),
+        "empty_output_datasets_needing_review": empty_datasets,
+        "empty_dataset_review": empty_review,
     }), encoding="utf-8")
     for item in path.iterdir():
         item.chmod(0o600)
@@ -171,10 +190,10 @@ def main() -> int:
         with psycopg.connect(host=app.host, port=app.port, dbname=app.dbname, user=app.user, password=app.password, connect_timeout=5) as conn:
             schema_sql = (ROOT / "db" / "warehouse_schema.sql").read_text(encoding="utf-8")
             conn.execute(psycopg.sql.SQL(schema_sql), prepare=False)
-            conn.execute("INSERT INTO warehouse.dim_product (product_id, product_name, unit_price, batch_id) VALUES (1, 'Legacy synthetic', 2.50, 'legacy')")
-            conn.execute("INSERT INTO warehouse.dim_order (order_id, order_date, order_status, reported_total_amount, batch_id) VALUES (10, '2026-01-02', 'SYNTHETIC', 5.00, 'legacy')")
-            conn.execute("INSERT INTO warehouse.fact_order_item (order_item_id, order_id, product_id, order_date, order_status, quantity, unit_price, line_amount, batch_id) VALUES (20, 10, 1, '2026-01-02', 'SYNTHETIC', 2, 2.50, 5.00, 'legacy')")
-            conn.execute("INSERT INTO warehouse.agg_monthly_product_demand (order_month, product_id, quantity_sold, batch_id) VALUES ('2026-01', 1, 2, 'legacy')")
+            conn.execute("INSERT INTO warehouse.dim_product (product_id, product_name, unit_price, batch_id) VALUES (1, 'Legacy synthetic', 2.50, 'legacy'), (2, 'Stale synthetic', 1.25, 'legacy')")
+            conn.execute("INSERT INTO warehouse.dim_order (order_id, order_date, order_status, reported_total_amount, batch_id) VALUES (10, '2026-01-02', 'SYNTHETIC', 5.00, 'legacy'), (11, '2025-12-02', 'SYNTHETIC', 2.50, 'legacy')")
+            conn.execute("INSERT INTO warehouse.fact_order_item (order_item_id, order_id, product_id, order_date, order_status, quantity, unit_price, line_amount, batch_id) VALUES (20, 10, 1, '2026-01-02', 'SYNTHETIC', 2, 2.50, 5.00, 'legacy'), (21, 11, 2, '2025-12-02', 'SYNTHETIC', 1, 1.25, 1.25, 'legacy')")
+            conn.execute("INSERT INTO warehouse.agg_monthly_product_demand (order_month, product_id, quantity_sold, batch_id) VALUES ('2026-01', 1, 2, 'legacy'), ('2025-12', 2, 1, 'legacy')")
             conn.execute("INSERT INTO warehouse.agg_monthly_order_sales (order_month, order_count, sales_amount, batch_id) VALUES ('2026-01', 1, 5.00, 'legacy')")
             for legacy_type in (
                 "ALTER TABLE warehouse.dim_order ALTER COLUMN reported_total_amount TYPE NUMERIC(12,2)",
@@ -275,8 +294,10 @@ def main() -> int:
             assert conn.execute("SELECT sales_amount FROM warehouse.agg_monthly_order_sales").fetchone() == (Decimal("5.1234"),)
             audit = conn.execute("SELECT status, batch_id, code_version FROM pipeline_audit.load_runs WHERE load_run_id = %s", (result["run_id"],)).fetchone()
             assert audit == ("SUCCESS", "BATCH-initial", result["code_version"])
-            product_log = conn.execute("SELECT records_inserted, records_updated, records_loaded FROM pipeline_audit.load_table_log WHERE load_run_id = %s AND table_name = 'dim_product'", (result["run_id"],)).fetchone()
-            assert product_log is not None and product_log[0] + product_log[1] == product_log[2] == 1
+            product_log = conn.execute("SELECT records_inserted, records_updated, records_deleted, records_loaded FROM pipeline_audit.load_table_log WHERE load_run_id = %s AND table_name = 'dim_product'", (result["run_id"],)).fetchone()
+            assert product_log == (0, 1, 1, 1)
+            assert conn.execute("SELECT COUNT(*) FROM warehouse.dim_product WHERE product_id = 2").fetchone() == (0,)
+            assert conn.execute("SELECT COUNT(*) FROM warehouse.fact_order_item WHERE order_item_id = 21").fetchone() == (0,)
             success_counts = conn.execute(
                 "SELECT records_received, records_loaded, records_rejected, records_unprocessed, records_rolled_back "
                 "FROM pipeline_audit.load_table_log WHERE load_run_id = %s", (result["run_id"],)
@@ -378,6 +399,7 @@ def main() -> int:
         newer = scratch / "newer"
         make_handover(
             newer, label="newer",
+            include_new_product=True,
             source_snapshot_created_at="2026-01-02T00:00:00Z",
         )
         newer_manifest = json.loads((newer / "manifest.json").read_text(encoding="utf-8"))
@@ -392,7 +414,14 @@ def main() -> int:
                 datetime.fromisoformat(newer_manifest["source_snapshot_created_at"].replace("Z", "+00:00")),
                 datetime.fromisoformat(newer_manifest["created_at"].replace("Z", "+00:00")),
             )
-            assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic newer",)
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product WHERE product_id = 1").fetchone() == ("Synthetic newer",)
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product WHERE product_id = 3").fetchone() == ("Synthetic new newer",)
+            newer_product_log = conn.execute(
+                "SELECT records_inserted, records_updated, records_deleted, records_loaded "
+                "FROM pipeline_audit.load_table_log WHERE load_run_id = %s AND table_name = 'dim_product'",
+                (newer_result["run_id"],),
+            ).fetchone()
+            assert newer_product_log == (1, 1, 0, 2)
 
         older = scratch / "older"
         make_handover(
@@ -406,7 +435,8 @@ def main() -> int:
         else:
             raise AssertionError("Older source snapshot unexpectedly replaced the newer committed batch")
         with psycopg.connect(host=app.host, port=port, dbname=test_db, user=app_user, password=app_password, connect_timeout=5) as conn:
-            assert conn.execute("SELECT product_name FROM warehouse.dim_product").fetchone() == ("Synthetic newer",)
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product WHERE product_id = 1").fetchone() == ("Synthetic newer",)
+            assert conn.execute("SELECT product_name FROM warehouse.dim_product WHERE product_id = 3").fetchone() == ("Synthetic new newer",)
             assert conn.execute(
                 "SELECT status FROM pipeline_audit.load_runs WHERE batch_id = 'BATCH-older' ORDER BY started_at DESC LIMIT 1"
             ).fetchone() == ("FAILED",)

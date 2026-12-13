@@ -15,13 +15,16 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
+from smartstock_pipeline.load_pipeline import validate_handover
 from smartstock_pipeline.transform import (
     OUTPUT_HEADERS,
+    OUTPUT_KEY_FIELDS,
     DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY,
     DEFAULT_REJECTION_THRESHOLD,
     TransformationError,
     _load_config,
     _apply_package,
+    _eligible_unique_rows,
     _profile,
     _transform,
     _validate_outputs,
@@ -209,6 +212,20 @@ class TransformUnitTests(unittest.TestCase):
         self.assertEqual(checks["V-05"]["result"], "FAIL")
         self.assertEqual(checks["V-08"]["result"], "FAIL")
 
+    def test_duplicate_key_partition_excludes_every_copy_without_selecting_a_winner(self):
+        rows = [
+            {"product_id": 1, "product_name": "duplicate A"},
+            {"product_id": 1, "product_name": "duplicate B"},
+            {"product_id": 2, "product_name": "eligible"},
+        ]
+
+        eligible, duplicate_keys = _eligible_unique_rows(rows, OUTPUT_KEY_FIELDS.get("dim_product", ("product_id",)))
+
+        self.assertEqual(eligible, [rows[2]])
+        self.assertEqual(duplicate_keys, [
+            {"record_key": {"product_id": 1}, "occurrences": 2},
+        ])
+
     def test_profile_reports_rule_linked_aggregate_counts_without_source_samples(self):
         self.state["products_materials"]["1"]["reorder_level"] = ""
         self.state["inventory"]["5"]["reorder_level"] = ""
@@ -333,9 +350,10 @@ class TransformPackageTests(unittest.TestCase):
             os.chmod(path, 0o600)
         return handover
 
-    def _run_transformation(self, input_dir, output_dir, config_path, state_dir):
+    def _run_transformation(self, input_dir, output_dir, config_path, state_dir, **review_options):
         log_dir = Path(output_dir).parent / "transformation-logs"
-        return run_transformation(input_dir, output_dir, config_path, state_dir, log_dir=log_dir)
+        return run_transformation(input_dir, output_dir, config_path, state_dir,
+                                  log_dir=log_dir, **review_options)
 
     def test_profile_runs_before_transformation(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -413,7 +431,25 @@ class TransformPackageTests(unittest.TestCase):
                       "movement_type_map": {}}
             config_path.write_text(json.dumps(config)); os.chmod(config_path, 0o600)
             state_dir, output = root / "state", root / "output"
-            result = self._run_transformation(handover, output, config_path, state_dir)
+            empty_outputs = ["agg_annual_stock_in", "agg_monthly_product_movement",
+                             "fact_inventory_snapshot", "fact_stock_movement"]
+            review_output = root / "review-output"
+            review_result = self._run_transformation(handover, review_output, config_path, state_dir)
+            self.assertEqual(review_result["status"], "MANUAL REVIEW")
+            self.assertFalse((review_output / "handover_ready.json").exists())
+            self.assertFalse((state_dir / "reference_state.json").exists())
+            review_profile = json.loads((review_output / "profile_report.json").read_text())
+            self.assertEqual(review_profile["empty_output_datasets_needing_review"], empty_outputs)
+            review_validation = json.loads((review_output / "validation_report.json").read_text())
+            empty_check = next(item for item in review_validation["checks"] if item["check_id"] == "V-12")
+            self.assertEqual(empty_check["result"], "FAIL")
+
+            result = self._run_transformation(
+                handover, output, config_path, state_dir,
+                acknowledge_empty_datasets=empty_outputs,
+                empty_dataset_reviewer="synthetic-reviewer",
+                empty_dataset_review_note="Reviewed zero-row inventory and stock movement outputs for this fixture.",
+            )
             self.assertEqual(result["status"], "APPROVED", (output / "validation_report.json").read_text())
             self.assertTrue((output / "handover_ready.json").is_file())
             self.assertTrue((state_dir / "reference_state.json").is_file())
@@ -423,6 +459,10 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual(stat_mode(profile_path), 0o600)
             profile = json.loads(profile_path.read_text())
             self.assertEqual(set(profile["tables"]), set(CONTRACTS))
+            self.assertEqual(profile["empty_tables_needing_review"], ["inventory", "stock_movements"])
+            self.assertEqual(profile["empty_output_datasets_needing_review"], empty_outputs)
+            self.assertEqual(profile["empty_dataset_review"]["status"], "REVIEWED")
+            self.assertEqual(profile["empty_dataset_review"]["reviewer"], "synthetic-reviewer")
             self.assertEqual(profile["tables"]["products_materials"]["row_count"], 1)
             for finding in profile["findings"]:
                 self.assertTrue({"affected_count", "total_records", "affected_percent", "rules"} <= set(finding))
@@ -489,6 +529,10 @@ class TransformPackageTests(unittest.TestCase):
             self.assertEqual(acceptance_out["run_id"], manifest["run_id"])
             self.assertEqual(acceptance_out["batch_id"], manifest["batch_id"])
             self.assertEqual(acceptance_out["manifest_sha256"], hashlib.sha256((output / "manifest.json").read_bytes()).hexdigest())
+            load_manifest, load_paths, load_counts, _ = validate_handover(output)
+            self.assertEqual(set(load_paths), set(OUTPUT_HEADERS))
+            self.assertEqual(set(load_counts), set(OUTPUT_HEADERS))
+            self.assertEqual(load_manifest["empty_dataset_review"]["status"], "REVIEWED")
             for dataset_name, entry in manifest["datasets"].items():
                 self.assertEqual(entry["file"], f"{dataset_name}.csv")
                 self.assertEqual(entry["columns"], list(OUTPUT_HEADERS[dataset_name]))
@@ -509,7 +553,12 @@ class TransformPackageTests(unittest.TestCase):
                 rows = list(csv.DictReader(source))
             self.assertEqual(rows[0]["sales_amount"], "10.00")
             retry_output = root / "retry-output"
-            retry = self._run_transformation(handover, retry_output, config_path, state_dir)
+            retry = self._run_transformation(
+                handover, retry_output, config_path, state_dir,
+                acknowledge_empty_datasets=empty_outputs,
+                empty_dataset_reviewer="synthetic-reviewer",
+                empty_dataset_review_note="Reviewed zero-row inventory and stock movement outputs for this fixture.",
+            )
             retry_manifest = json.loads((retry_output / "manifest.json").read_text())
             self.assertEqual(retry["status"], "APPROVED")
             self.assertNotEqual(retry_manifest["attempt_id"], manifest["attempt_id"])
@@ -561,13 +610,115 @@ class TransformPackageTests(unittest.TestCase):
                     {"orders": order_rows},
                 )
                 output, state_dir = root / f"output-{rejected_count}", root / f"state-{rejected_count}"
-                result = self._run_transformation(handover, output, config_path, state_dir)
+                empty_outputs = [
+                    "agg_annual_stock_in", "agg_monthly_product_demand",
+                    "agg_monthly_product_movement", "dim_product", "fact_inventory_snapshot",
+                    "fact_order_item", "fact_stock_movement",
+                ]
+                result = self._run_transformation(
+                    handover, output, config_path, state_dir,
+                    acknowledge_empty_datasets=empty_outputs,
+                    empty_dataset_reviewer="synthetic-reviewer",
+                    empty_dataset_review_note="Reviewed zero-row outputs for the synthetic order-only fixture.",
+                )
                 self.assertEqual(result["status"], expected_status)
                 validation = json.loads((output / "validation_report.json").read_text())
                 v10 = next(check for check in validation["checks"] if check["check_id"] == "V-10")
                 self.assertEqual(v10["rejection_rate"], rejected_count / 100)
                 self.assertEqual(v10["threshold"], DEFAULT_REJECTION_THRESHOLD)
                 self.assertEqual((output / "handover_ready.json").exists(), rejected_count == 1)
+
+    def test_missing_required_values_above_existing_rejection_threshold_hold_for_review(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(self_config()))
+            os.chmod(config_path, 0o600)
+            products = [
+                [str(product_id), "" if product_id <= 2 else f"Synthetic product {product_id}",
+                 "", "10.00", "2", "active", "2026-01-01 09:00:00"]
+                for product_id in range(1, 101)
+            ]
+            handover = self._make_handover(
+                root, "missing-required-values", "RUN-MISSING-THRESHOLD", "full_snapshot",
+                {"products_materials": products},
+            )
+            output = root / "output"
+            result = self._run_transformation(handover, output, config_path, root / "state")
+
+            self.assertEqual(result["status"], "MANUAL REVIEW")
+            self.assertFalse((output / "handover_ready.json").exists())
+            profile = json.loads((output / "profile_report.json").read_text())
+            missing_names = next(item for item in profile["findings"] if item["issue_id"] == "P-02")
+            self.assertEqual((missing_names["affected_count"], missing_names["total_records"]), (2, 100))
+            validation = json.loads((output / "validation_report.json").read_text())
+            rejection_check = next(item for item in validation["checks"] if item["check_id"] == "V-10")
+            self.assertEqual(rejection_check["result"], "FAIL")
+            self.assertEqual(rejection_check["severity"], "REVIEW")
+            self.assertEqual(rejection_check["affected_count"], 2)
+            self.assertEqual(rejection_check["rejection_rate"], 0.02)
+            self.assertEqual(rejection_check["threshold"], DEFAULT_REJECTION_THRESHOLD)
+
+    def test_rejected_review_output_excludes_all_duplicate_key_copies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "config.json"
+            config_path.write_text(json.dumps(self_config()))
+            os.chmod(config_path, 0o600)
+            products = [
+                ["1", "Synthetic duplicate product", "Demo", "2.50", "3", "active", "2026-01-01 00:00:00"],
+                ["2", "Synthetic eligible product", "Demo", "4.25", "2", "active", "2026-01-01 00:00:00"],
+            ]
+            handover = self._make_handover(
+                root, "duplicate-output", "RUN-DUPLICATE-OUTPUT", "full_snapshot",
+                {"products_materials": products},
+            )
+            def product(product_id, name, price):
+                return {
+                    "product_id": product_id, "product_name": name, "category": "Demo",
+                    "unit_price": Decimal(price), "reorder_level": 2,
+                    "product_status": "active", "updated_at": None,
+                }
+
+            outputs = {name: [] for name in OUTPUT_HEADERS}
+            outputs["dim_product"] = [
+                product(1, "Synthetic duplicate A", "2.50"),
+                product(1, "Synthetic duplicate B", "2.50"),
+                product(2, "Synthetic eligible product", "4.25"),
+            ]
+            stats = {
+                "records_read": {}, "records_accepted": {}, "records_rejected": {},
+                "records_modified": {}, "records_duplicates_removed": {},
+                "records_excluded": {}, "rules_applied": {}, "exclusion_audit": [],
+                "canonical_order_statuses": {"DELIVERED"},
+                "eligible_sales_statuses": {"DELIVERED"},
+            }
+            empty_outputs = [name for name in OUTPUT_HEADERS if name != "dim_product"]
+            output = root / "rejected-output"
+
+            with patch("smartstock_pipeline.transform._transform", return_value=(outputs, stats, [])):
+                result = self._run_transformation(
+                    handover, output, config_path, root / "state",
+                    acknowledge_empty_datasets=empty_outputs,
+                    empty_dataset_reviewer="synthetic-reviewer",
+                    empty_dataset_review_note="Checked zero-row review outputs for this synthetic duplicate-key test.",
+                )
+
+            self.assertEqual(result["status"], "REJECTED")
+            self.assertFalse((output / "handover_ready.json").exists())
+            self.assertFalse((root / "state" / "reference_state.json").exists())
+            validation = json.loads((output / "validation_report.json").read_text())
+            duplicate_check = next(
+                item for item in validation["checks"] if item["check_id"] == "V-02:dim_product"
+            )
+            self.assertEqual((duplicate_check["result"], duplicate_check["affected_count"]), ("FAIL", 1))
+            self.assertEqual(duplicate_check["eligible_record_count"], 1)
+            self.assertEqual(duplicate_check["duplicate_keys"], [
+                {"record_key": {"product_id": 1}, "occurrences": 2},
+            ])
+            with (output / "dim_product.csv").open(newline="") as source:
+                eligible_rows = list(csv.DictReader(source))
+            self.assertEqual([row["product_id"] for row in eligible_rows], ["2"])
 
     def test_incremental_approved_update_and_unchanged_replay_are_reconciled(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -582,13 +733,24 @@ class TransformPackageTests(unittest.TestCase):
             }
             baseline = self._make_handover(root, "baseline", "RUN-BASE", "full_snapshot", baseline_files)
             state_dir = root / "state"
-            first = self._run_transformation(baseline, root / "baseline-out", config_path, state_dir)
+            empty_outputs = ["agg_annual_stock_in", "agg_monthly_product_movement",
+                             "fact_inventory_snapshot", "fact_stock_movement"]
+            review_options = {
+                "acknowledge_empty_datasets": empty_outputs,
+                "empty_dataset_reviewer": "synthetic-reviewer",
+                "empty_dataset_review_note": "Reviewed zero-row inventory and stock movement outputs for this fixture.",
+            }
+            first = self._run_transformation(
+                baseline, root / "baseline-out", config_path, state_dir, **review_options
+            )
             self.assertEqual(first["status"], "APPROVED")
 
             updated_product = ["1", "Glass Updated", "", "10.00", "2", "active", "2026-01-02 09:00:00"]
             delta = self._make_handover(root, "delta", "RUN-DELTA", "content_changes_since:RUN-BASE",
                                         {"products_materials": [updated_product]})
-            updated = self._run_transformation(delta, root / "delta-out", config_path, state_dir)
+            updated = self._run_transformation(
+                delta, root / "delta-out", config_path, state_dir, **review_options
+            )
             self.assertEqual(updated["status"], "APPROVED")
             delta_manifest = json.loads((root / "delta-out" / "manifest.json").read_text())
             product_check = next(check for check in delta_manifest["validation_results"]
@@ -598,12 +760,16 @@ class TransformPackageTests(unittest.TestCase):
             with (root / "delta-out" / "dim_product.csv").open(newline="") as source:
                 self.assertEqual(next(csv.DictReader(source))["product_name"], "Glass Updated")
             with self.assertRaises(TransformationError):
-                self._run_transformation(delta, root / "delta-replay-out", config_path, state_dir)
+                self._run_transformation(
+                    delta, root / "delta-replay-out", config_path, state_dir, **review_options
+                )
             self.assertFalse((root / "delta-replay-out").exists())
 
             replay = self._make_handover(root, "replay", "RUN-REPLAY", "content_changes_since:RUN-DELTA",
                                          {"products_materials": [updated_product]})
-            replay_result = self._run_transformation(replay, root / "replay-out", config_path, state_dir)
+            replay_result = self._run_transformation(
+                replay, root / "replay-out", config_path, state_dir, **review_options
+            )
             self.assertEqual(replay_result["status"], "APPROVED")
             replay_manifest = json.loads((root / "replay-out" / "manifest.json").read_text())
             replay_check = next(check for check in replay_manifest["validation_results"]
@@ -623,7 +789,16 @@ class TransformPackageTests(unittest.TestCase):
             }
             baseline = self._make_handover(root, "baseline", "RUN-AGG-BASE", "full_snapshot", base_files)
             state_dir = root / "state"
-            self._run_transformation(baseline, root / "baseline-out", config_path, state_dir)
+            empty_outputs = ["agg_annual_stock_in", "agg_monthly_product_movement",
+                             "fact_inventory_snapshot", "fact_stock_movement"]
+            review_options = {
+                "acknowledge_empty_datasets": empty_outputs,
+                "empty_dataset_reviewer": "synthetic-reviewer",
+                "empty_dataset_review_note": "Reviewed zero-row inventory and stock movement outputs for this fixture.",
+            }
+            self._run_transformation(
+                baseline, root / "baseline-out", config_path, state_dir, **review_options
+            )
 
             delta = self._make_handover(
                 root, "delta", "RUN-AGG-DELTA", "content_changes_since:RUN-AGG-BASE",
@@ -631,7 +806,7 @@ class TransformPackageTests(unittest.TestCase):
                  "order_items": [["100", "10", "1", "3", "10.00"]]},
             )
             output = root / "delta-out"
-            result = self._run_transformation(delta, output, config_path, state_dir)
+            result = self._run_transformation(delta, output, config_path, state_dir, **review_options)
             self.assertEqual(result["status"], "APPROVED")
             delta_manifest = json.loads((output / "manifest.json").read_text())
             self.assertEqual(delta_manifest["records_modified"], {

@@ -1,0 +1,1319 @@
+{
+  "cumulative_state": {
+    "empty_tables_needing_review": [],
+    "findings": [
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "product_name"
+        ],
+        "illustrative_sample": "\"  Glass  \"",
+        "issue_id": "P-01",
+        "issue_type": "Whitespace",
+        "rules": [
+          "C-01"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "products_materials",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "category"
+        ],
+        "illustrative_sample": "\" glass \"",
+        "issue_id": "P-01b",
+        "issue_type": "Whitespace",
+        "rules": [
+          "C-01"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "products_materials",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "status"
+        ],
+        "illustrative_sample": "\" delivered \"",
+        "issue_id": "P-01c",
+        "issue_type": "Whitespace",
+        "rules": [
+          "C-01"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "orders",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "movement_type"
+        ],
+        "illustrative_sample": "\" RECEIPT \"",
+        "issue_id": "P-01d",
+        "issue_type": "Whitespace",
+        "rules": [
+          "C-01"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "stock_movements",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "product_name"
+        ],
+        "illustrative_sample": "\"\"",
+        "issue_id": "P-02",
+        "issue_type": "Required text missing",
+        "rules": [
+          "C-02"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "products_materials",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "unit_price"
+        ],
+        "illustrative_sample": "-150.00",
+        "issue_id": "P-03",
+        "issue_type": "Missing or negative price",
+        "rules": [
+          "C-03",
+          "S-03"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "products_materials",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "reorder_level"
+        ],
+        "illustrative_sample": "-1",
+        "issue_id": "P-03b",
+        "issue_type": "Invalid or negative product reorder level",
+        "rules": [
+          "C-03",
+          "S-02"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "products_materials",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "product_id"
+        ],
+        "illustrative_sample": "same key in two rows",
+        "issue_id": "P-04",
+        "issue_type": "Duplicate source key",
+        "rules": [
+          "C-04"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "products_materials",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "quantity_on_hand"
+        ],
+        "illustrative_sample": "-3",
+        "issue_id": "P-05",
+        "issue_type": "Missing or negative stock quantity",
+        "rules": [
+          "C-05",
+          "S-02"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "inventory",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "reorder_level"
+        ],
+        "illustrative_sample": "-1",
+        "issue_id": "P-05b",
+        "issue_type": "Invalid or negative inventory reorder level",
+        "rules": [
+          "C-05",
+          "S-02"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "inventory",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "product_id"
+        ],
+        "illustrative_sample": "unknown product key",
+        "issue_id": "P-06a",
+        "issue_type": "Inventory orphan product",
+        "rules": [
+          "C-06"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "inventory",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "product_id"
+        ],
+        "illustrative_sample": "unknown product key",
+        "issue_id": "P-06b",
+        "issue_type": "Stock-movement orphan product",
+        "rules": [
+          "C-06"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "stock_movements",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "order_date"
+        ],
+        "illustrative_sample": "31/31/2026",
+        "issue_id": "P-07",
+        "issue_type": "Invalid date format",
+        "rules": [
+          "S-01"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "orders",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "status"
+        ],
+        "illustrative_sample": "unknown-code",
+        "issue_id": "P-08",
+        "issue_type": "Missing or unmapped order status",
+        "rules": [
+          "C-07",
+          "S-04"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "orders",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "total_amount"
+        ],
+        "illustrative_sample": "-100.00",
+        "issue_id": "P-09",
+        "issue_type": "Missing or negative order total",
+        "rules": [
+          "C-12",
+          "S-03"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "orders",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "quantity"
+        ],
+        "illustrative_sample": "0 or -2",
+        "issue_id": "P-10",
+        "issue_type": "Invalid or nonpositive quantity",
+        "rules": [
+          "C-08",
+          "S-02"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "order_items",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "unit_price"
+        ],
+        "illustrative_sample": "-20.00",
+        "issue_id": "P-11",
+        "issue_type": "Missing or negative item price",
+        "rules": [
+          "C-09",
+          "S-03"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "order_items",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "order_id"
+        ],
+        "illustrative_sample": "unknown order key",
+        "issue_id": "P-12a",
+        "issue_type": "Order-item orphan order",
+        "rules": [
+          "C-06"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "order_items",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "product_id"
+        ],
+        "illustrative_sample": "unknown product key",
+        "issue_id": "P-12b",
+        "issue_type": "Order-item orphan product",
+        "rules": [
+          "C-06"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "order_items",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "movement_type"
+        ],
+        "illustrative_sample": "unknown-code",
+        "issue_id": "P-13",
+        "issue_type": "Unmapped movement type",
+        "rules": [
+          "S-05"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "stock_movements",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "quantity"
+        ],
+        "illustrative_sample": "0",
+        "issue_id": "P-14",
+        "issue_type": "Nonpositive movement quantity",
+        "rules": [
+          "C-10",
+          "S-02"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "stock_movements",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "product_name",
+          "category",
+          "status"
+        ],
+        "illustrative_sample": "[control character]",
+        "issue_id": "P-15-products_materials",
+        "issue_type": "Unsupported control character",
+        "rules": [
+          "C-11"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "products_materials",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [],
+        "illustrative_sample": "[control character]",
+        "issue_id": "P-15-inventory",
+        "issue_type": "Unsupported control character",
+        "rules": [
+          "C-11"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "inventory",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "status"
+        ],
+        "illustrative_sample": "[control character]",
+        "issue_id": "P-15-orders",
+        "issue_type": "Unsupported control character",
+        "rules": [
+          "C-11"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "orders",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [],
+        "illustrative_sample": "[control character]",
+        "issue_id": "P-15-order_items",
+        "issue_type": "Unsupported control character",
+        "rules": [
+          "C-11"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "order_items",
+        "total_records": 20
+      },
+      {
+        "affected_count": 0,
+        "affected_percent": 0.0,
+        "columns": [
+          "movement_type"
+        ],
+        "illustrative_sample": "[control character]",
+        "issue_id": "P-15-stock_movements",
+        "issue_type": "Unsupported control character",
+        "rules": [
+          "C-11"
+        ],
+        "sample_is_synthetic": true,
+        "table_name": "stock_movements",
+        "total_records": 20
+      }
+    ],
+    "tables": {
+      "inventory": {
+        "columns": {
+          "inventory_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "last_updated": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "product_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "quantity_on_hand": {
+            "distinct_count": 1,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "reorder_level": {
+            "distinct_count": 1,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          }
+        },
+        "duplicate_primary_key_count": 0,
+        "row_count": 20
+      },
+      "order_items": {
+        "columns": {
+          "order_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "order_item_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "product_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "quantity": {
+            "distinct_count": 1,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "unit_price": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          }
+        },
+        "duplicate_primary_key_count": 0,
+        "row_count": 20
+      },
+      "orders": {
+        "columns": {
+          "customer_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "order_date": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "order_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "status": {
+            "distinct_count": 1,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "total_amount": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          }
+        },
+        "duplicate_primary_key_count": 0,
+        "row_count": 20
+      },
+      "products_materials": {
+        "columns": {
+          "category": {
+            "distinct_count": 2,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "product_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "product_name": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "reorder_level": {
+            "distinct_count": 1,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "status": {
+            "distinct_count": 1,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "unit_price": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "updated_at": {
+            "distinct_count": 1,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          }
+        },
+        "duplicate_primary_key_count": 0,
+        "row_count": 20
+      },
+      "stock_movements": {
+        "columns": {
+          "movement_date": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "movement_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "movement_type": {
+            "distinct_count": 1,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "product_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "quantity": {
+            "distinct_count": 1,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          },
+          "reference_id": {
+            "distinct_count": 20,
+            "invalid_format_count": 0,
+            "invalid_format_percent": 0.0,
+            "null_count": 0,
+            "null_percent": 0.0
+          }
+        },
+        "duplicate_primary_key_count": 0,
+        "row_count": 20
+      }
+    }
+  },
+  "empty_dataset_review": {
+    "empty_datasets": [],
+    "review_note": null,
+    "reviewer": null,
+    "status": "NOT_REQUIRED"
+  },
+  "empty_output_datasets_needing_review": [],
+  "empty_tables_needing_review": [],
+  "findings": [
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "product_name"
+      ],
+      "illustrative_sample": "\"  Glass  \"",
+      "issue_id": "P-01",
+      "issue_type": "Whitespace",
+      "rules": [
+        "C-01"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "products_materials",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "category"
+      ],
+      "illustrative_sample": "\" glass \"",
+      "issue_id": "P-01b",
+      "issue_type": "Whitespace",
+      "rules": [
+        "C-01"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "products_materials",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "status"
+      ],
+      "illustrative_sample": "\" delivered \"",
+      "issue_id": "P-01c",
+      "issue_type": "Whitespace",
+      "rules": [
+        "C-01"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "orders",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "movement_type"
+      ],
+      "illustrative_sample": "\" RECEIPT \"",
+      "issue_id": "P-01d",
+      "issue_type": "Whitespace",
+      "rules": [
+        "C-01"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "stock_movements",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "product_name"
+      ],
+      "illustrative_sample": "\"\"",
+      "issue_id": "P-02",
+      "issue_type": "Required text missing",
+      "rules": [
+        "C-02"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "products_materials",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "unit_price"
+      ],
+      "illustrative_sample": "-150.00",
+      "issue_id": "P-03",
+      "issue_type": "Missing or negative price",
+      "rules": [
+        "C-03",
+        "S-03"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "products_materials",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "reorder_level"
+      ],
+      "illustrative_sample": "-1",
+      "issue_id": "P-03b",
+      "issue_type": "Invalid or negative product reorder level",
+      "rules": [
+        "C-03",
+        "S-02"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "products_materials",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "product_id"
+      ],
+      "illustrative_sample": "same key in two rows",
+      "issue_id": "P-04",
+      "issue_type": "Duplicate source key",
+      "rules": [
+        "C-04"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "products_materials",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "quantity_on_hand"
+      ],
+      "illustrative_sample": "-3",
+      "issue_id": "P-05",
+      "issue_type": "Missing or negative stock quantity",
+      "rules": [
+        "C-05",
+        "S-02"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "inventory",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "reorder_level"
+      ],
+      "illustrative_sample": "-1",
+      "issue_id": "P-05b",
+      "issue_type": "Invalid or negative inventory reorder level",
+      "rules": [
+        "C-05",
+        "S-02"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "inventory",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "product_id"
+      ],
+      "illustrative_sample": "unknown product key",
+      "issue_id": "P-06a",
+      "issue_type": "Inventory orphan product",
+      "rules": [
+        "C-06"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "inventory",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "product_id"
+      ],
+      "illustrative_sample": "unknown product key",
+      "issue_id": "P-06b",
+      "issue_type": "Stock-movement orphan product",
+      "rules": [
+        "C-06"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "stock_movements",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "order_date"
+      ],
+      "illustrative_sample": "31/31/2026",
+      "issue_id": "P-07",
+      "issue_type": "Invalid date format",
+      "rules": [
+        "S-01"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "orders",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "status"
+      ],
+      "illustrative_sample": "unknown-code",
+      "issue_id": "P-08",
+      "issue_type": "Missing or unmapped order status",
+      "rules": [
+        "C-07",
+        "S-04"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "orders",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "total_amount"
+      ],
+      "illustrative_sample": "-100.00",
+      "issue_id": "P-09",
+      "issue_type": "Missing or negative order total",
+      "rules": [
+        "C-12",
+        "S-03"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "orders",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "quantity"
+      ],
+      "illustrative_sample": "0 or -2",
+      "issue_id": "P-10",
+      "issue_type": "Invalid or nonpositive quantity",
+      "rules": [
+        "C-08",
+        "S-02"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "order_items",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "unit_price"
+      ],
+      "illustrative_sample": "-20.00",
+      "issue_id": "P-11",
+      "issue_type": "Missing or negative item price",
+      "rules": [
+        "C-09",
+        "S-03"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "order_items",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "order_id"
+      ],
+      "illustrative_sample": "unknown order key",
+      "issue_id": "P-12a",
+      "issue_type": "Order-item orphan order",
+      "rules": [
+        "C-06"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "order_items",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "product_id"
+      ],
+      "illustrative_sample": "unknown product key",
+      "issue_id": "P-12b",
+      "issue_type": "Order-item orphan product",
+      "rules": [
+        "C-06"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "order_items",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "movement_type"
+      ],
+      "illustrative_sample": "unknown-code",
+      "issue_id": "P-13",
+      "issue_type": "Unmapped movement type",
+      "rules": [
+        "S-05"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "stock_movements",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "quantity"
+      ],
+      "illustrative_sample": "0",
+      "issue_id": "P-14",
+      "issue_type": "Nonpositive movement quantity",
+      "rules": [
+        "C-10",
+        "S-02"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "stock_movements",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "product_name",
+        "category",
+        "status"
+      ],
+      "illustrative_sample": "[control character]",
+      "issue_id": "P-15-products_materials",
+      "issue_type": "Unsupported control character",
+      "rules": [
+        "C-11"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "products_materials",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [],
+      "illustrative_sample": "[control character]",
+      "issue_id": "P-15-inventory",
+      "issue_type": "Unsupported control character",
+      "rules": [
+        "C-11"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "inventory",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "status"
+      ],
+      "illustrative_sample": "[control character]",
+      "issue_id": "P-15-orders",
+      "issue_type": "Unsupported control character",
+      "rules": [
+        "C-11"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "orders",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [],
+      "illustrative_sample": "[control character]",
+      "issue_id": "P-15-order_items",
+      "issue_type": "Unsupported control character",
+      "rules": [
+        "C-11"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "order_items",
+      "total_records": 20
+    },
+    {
+      "affected_count": 0,
+      "affected_percent": 0.0,
+      "columns": [
+        "movement_type"
+      ],
+      "illustrative_sample": "[control character]",
+      "issue_id": "P-15-stock_movements",
+      "issue_type": "Unsupported control character",
+      "rules": [
+        "C-11"
+      ],
+      "sample_is_synthetic": true,
+      "table_name": "stock_movements",
+      "total_records": 20
+    }
+  ],
+  "tables": {
+    "inventory": {
+      "columns": {
+        "inventory_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "last_updated": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "product_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "quantity_on_hand": {
+          "distinct_count": 1,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "reorder_level": {
+          "distinct_count": 1,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        }
+      },
+      "duplicate_primary_key_count": 0,
+      "row_count": 20
+    },
+    "order_items": {
+      "columns": {
+        "order_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "order_item_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "product_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "quantity": {
+          "distinct_count": 1,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "unit_price": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        }
+      },
+      "duplicate_primary_key_count": 0,
+      "row_count": 20
+    },
+    "orders": {
+      "columns": {
+        "customer_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "order_date": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "order_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "status": {
+          "distinct_count": 1,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "total_amount": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        }
+      },
+      "duplicate_primary_key_count": 0,
+      "row_count": 20
+    },
+    "products_materials": {
+      "columns": {
+        "category": {
+          "distinct_count": 2,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "product_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "product_name": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "reorder_level": {
+          "distinct_count": 1,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "status": {
+          "distinct_count": 1,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "unit_price": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "updated_at": {
+          "distinct_count": 1,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        }
+      },
+      "duplicate_primary_key_count": 0,
+      "row_count": 20
+    },
+    "stock_movements": {
+      "columns": {
+        "movement_date": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "movement_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "movement_type": {
+          "distinct_count": 1,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "product_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "quantity": {
+          "distinct_count": 1,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        },
+        "reference_id": {
+          "distinct_count": 20,
+          "invalid_format_count": 0,
+          "invalid_format_percent": 0.0,
+          "null_count": 0,
+          "null_percent": 0.0
+        }
+      },
+      "duplicate_primary_key_count": 0,
+      "row_count": 20
+    }
+  }
+}

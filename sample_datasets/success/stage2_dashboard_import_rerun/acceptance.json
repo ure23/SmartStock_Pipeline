@@ -1,0 +1,20 @@
+{
+  "acceptance_status": "APPROVED",
+  "batch_id": "RUN-SYNTHETIC-ETL-20261213",
+  "decision": "APPROVED",
+  "empty_dataset_review": {
+    "empty_datasets": [],
+    "review_note": null,
+    "reviewer": null,
+    "status": "NOT_REQUIRED"
+  },
+  "empty_output_datasets_needing_review": [],
+  "manifest_sha256": "e6eaee606fde39d28f8e54c422cff025e3c17434c3c4f131285c7662bafcdb6b",
+  "parent_run_id": "RUN-SYNTHETIC-ETL-20261213",
+  "recorded_at": "2026-12-13T02:30:37.196095+00:00",
+  "rejection_rate": 0.0,
+  "rejection_threshold": 0.01,
+  "run_id": "TRF-b4198754-637f-4134-acf2-bd1cf66173e1",
+  "validation_status": "PASS",
+  "warnings": []
+}

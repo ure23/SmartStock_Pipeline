@@ -10,3 +10,4 @@ __pycache__/
 venv/
 logs/
 .test-load-scratch/
+/sample_datasets/run_outputs/

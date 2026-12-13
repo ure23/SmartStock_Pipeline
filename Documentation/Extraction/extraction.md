@@ -186,10 +186,13 @@ The extraction validation checks are used to verify that the required SmartStock
 | Primary Key Uniqueness | Primary key columns | Verify that source records have unique identifiers | No duplicate primary key values are found within the extracted records |
 | Record Count | Repeatable-read source snapshot, changed-row CSVs, and deletion tombstones | Reconcile per-table snapshot/read and emitted counts | Metadata reports the full source row counts scanned, changed rows exported, and deleted keys; these are separate measures and are not expected to be equal |
 | Extraction Completeness | Full repeatable-read source snapshot and prior hash state | Verify the complete set of changes visible in this database snapshot | Every new/changed row and deleted key is emitted; unchanged rows are skipped. This does not prove external-source delivery completeness. |
+| Configured Non-empty Table | Only tables explicitly named with `--require-rows` in the manual full-snapshot runner | Enforce a source contract that requires at least one record | Each configured table has at least one row; otherwise validation fails and no batch is published. No source table is treated as non-empty by default. |
 | Extraction Error Check | Python extraction process | Detect errors that occur while retrieving source data | No unhandled extraction errors are encountered |
 | Extraction Interruption Check | Extraction run | Verify that the extraction process finishes successfully | The extraction run completes without interruption |
 
 **Scope Limitation:** The validation checks are limited to the extraction stage. Data cleaning, data standardization, duplicate handling, missing-value treatment, and business transformations will be documented in the succeeding Transformation Stage.
+
+The manual full-snapshot runner accepts repeatable `--require-rows <table>` arguments only when the applicable source contract explicitly says that a table must contain records. An empty optional source is still exported as a header-only CSV; an empty explicitly required source fails validation and the atomic runner publishes no handover. The default required-row set is empty so this implementation does not invent table-specific business rules.
 
 ## 4. Extraction Metadata and Log Specification
 

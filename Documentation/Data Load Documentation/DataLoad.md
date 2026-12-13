@@ -4,13 +4,13 @@
 
 **Pipeline Stage:** Stage 3 – Data Load
 
-**Documentation Status:** The transactional loader, approved-handover checks, target schema validation, row-level audit references, critical post-load checks, code-version logging, reconciliation, duplicate-batch handling, transient database retries, caller-configured storage-capacity enforcement, and private per-attempt JSON logs are implemented and covered by unit tests. Stage 2/3 scheduling, unusual-empty-dataset acknowledgment, load-duration warning/abort behavior, retention automation, client-data operation, and formal Stage 3 acceptance remain unverified.
+**Documentation Status:** The transactional loader, approved-handover checks, target schema validation, row-level audit references, critical post-load checks, code-version logging, reconciliation, duplicate-batch handling, transient database retries, caller-configured storage-capacity enforcement, private per-attempt JSON logs, and explicit empty-output review gate are implemented and covered by unit tests. Stage 2/3 scheduling, load-duration warning/abort behavior, retention automation, client-data operation, and formal Stage 3 acceptance remain unverified.
 
 ## Rubric remediation checkpoint — 2026-12-13
 
-Stage 3 now requires an explicit owner-only `--log-dir`, at least one host-visible `--storage-check-path` for PostgreSQL data/WAL storage, and a positive `--minimum-free-bytes` value. Before connecting to PostgreSQL, it measures free space on the approved handover directory, every supplied target-storage path, and the private load-log directory. The threshold is enforced uniformly; the pipeline does not invent or approve the production reserve. Every attempt writes an owner-only JSON log (`0700` directory, `0600` file) with run/batch lineage, timestamps, code version, per-table count reconciliation, storage results, safe error code/message, and affected tables; the existing PostgreSQL audit remains authoritative for durable warehouse outcome and row-level references. Connection/preflight failures are therefore locally logged even when the database cannot be reached.
+Stage 3 requires an explicit owner-only `--log-dir`, at least one host-visible `--storage-check-path` for PostgreSQL data/WAL storage, and a positive `--minimum-free-bytes` value. Before connecting to PostgreSQL, it measures free space on the approved handover directory, every supplied target-storage path, and the private load-log directory. The threshold is enforced uniformly and remains caller-supplied. Every attempt writes an owner-only JSON log (`0700` directory, `0600` file) with run/batch lineage, timestamps, code version, per-table count reconciliation, storage results, safe error code/message, and affected tables; the existing PostgreSQL audit remains authoritative for durable warehouse outcome and row-level references. Connection/preflight failures are therefore locally logged even when the database cannot be reached. Stage 3 now reconciles complete snapshots by updating matched keys, inserting only new keys, and deleting absent keys.
 
-The remediation was unit-tested only. The PostgreSQL E2E scripts now require `SMARTSTOCK_TEST_STORAGE_PATHS` and `SMARTSTOCK_TEST_MIN_FREE_BYTES`; no database-creating E2E was run during this pass because its documented disposable-database create/drop gate was not separately authorized. No production reserve, live client-data acceptance, or production operation is claimed.
+Verification on the current local branch: **138 unit tests passed**; compileall and `git diff --check` passed. Both PostgreSQL E2E scripts passed with synthetic fixtures using uniquely named disposable databases, verified cleanup, and a 64 MiB test storage reserve. The Stage 1→Stage 2→Stage 3 run read back all nine target counts/values; the loader E2E additionally proved stale-key deletion, matched-key update without INSERT, new-key INSERT, audit counts, and rollback preservation. No client-data operation or deployment is claimed; this local follow-up has no CI run.
 
 ## Implementation checkpoint — 2026-12-11
 
@@ -82,8 +82,8 @@ The target database is dedicated to the SmartStock Pipeline and is separate from
 | Implemented Load Script | `python -m smartstock_pipeline.load_pipeline` |
 | Load Frequency | Operator-triggered for each approved cumulative Stage 2 package; the CLI is manually invoked |
 | Load Schedule | Once per each complete cumulative Stage 2 package marked `APPROVED`; a designated operator supplies the host-visible PostgreSQL data/WAL paths, the owner-approved minimum-free-space reserve, and the private log directory. No calendar schedule or automated Stage 3 scheduler is configured. |
-| Load Method | Bulk loading using PostgreSQL COPY and SQL INSERT |
-| Write Strategy | Full snapshot refresh |
+| Load Method | Bulk staging with PostgreSQL COPY, then SQL delete/update/insert reconciliation |
+| Write Strategy | Full cumulative snapshot reconciliation; matched rows are updated, new keys inserted, and keys absent from the snapshot deleted |
 | Expected Record Count | Based on the approved Transformation Stage metadata |
 | Operational Runtime Target | 30-minute target is a planning value only; duration warning/abort behavior is not implemented |
 
@@ -114,7 +114,7 @@ The expected number of records for each batch must match the record counts provi
 - Only approved transformed datasets are accepted for loading.
 - The Transformation Stage must provide a complete cumulative snapshot of all nine datasets.
 - The target database must be available before loading begins.
-- The proposed database role, `smartstock_loader`, must have the required SELECT, INSERT, DELETE, temporary table, and audit logging privileges.
+- The proposed database role, `smartstock_loader`, must have the required SELECT, INSERT, UPDATE, DELETE, temporary table, and audit logging privileges.
 - The loader must not have administrative privileges or write access to the operational source database.
 - Database credentials must be stored securely using environment variables and must not be included in the repository.
 - Loading may be affected by database connection failures, storage limitations, database locks, or large data volumes.
@@ -349,7 +349,7 @@ SCD Type 2 is not implemented. Therefore, effective_from, effective_to, and is_c
 
 The inventory snapshot table represents the latest available inventory state rather than a history of daily inventory snapshots.
 
-**Delete/soft-delete behavior:** Soft deletes are not implemented in the warehouse. Stage 1 emits source deletion tombstones, Stage 2 applies them to its cumulative state, and the approved full-cumulative package omits removed source keys. Stage 3 replaces the target snapshot, so rows absent from that complete package are physically removed; there is no `is_deleted`/`deleted_at` marker or retained deleted-row history. SCD Type 2 and soft-delete history require an approved retention/history requirement and a versioned schema change before implementation.
+**Delete/soft-delete behavior:** Soft deletes are not implemented in the warehouse. Stage 1 emits source deletion tombstones, Stage 2 applies them to its cumulative state, and the approved full-cumulative package omits removed source keys. Stage 3 reconciles the target to that package and physically removes keys absent from it; there is no `is_deleted`/`deleted_at` marker or retained deleted-row history. SCD Type 2 and soft-delete history require an approved retention/history requirement and a versioned schema change before implementation.
 
 The implementation validates each incoming dataset against the declared Stage 2 contract before writing. Before a client or production deployment, the owner must separately confirm that this contract is the approved source/business contract; current passing tests use synthetic fixtures and do not provide that confirmation.
 
@@ -357,23 +357,23 @@ The implementation validates each incoming dataset against the declared Stage 2 
 
 ### 3.1 Load Type and Write Logic
 
-The SmartStock Pipeline uses incremental extraction in Stage 1. However, the proposed Load Stage uses a full snapshot refresh to ensure that the target database reflects the complete and latest approved transformed datasets.
+The SmartStock Pipeline uses incremental extraction in Stage 1. Stage 3 accepts only complete cumulative snapshots and reconciles the target to that complete approved state; it does not insert unchanged existing keys again.
 
 This strategy also prevents outdated records and historical aggregates from remaining in the target database after upstream corrections or deletions.
 
 | Target Table | Load Type | Write Logic | Match Key | On Failure |
 | --- | --- | --- | --- | --- |
-| dim_product | Full | Replace, SCD Type 1-style | product_id | Roll back batch |
-| dim_order | Full | Replace, SCD Type 1-style | order_id | Roll back batch |
-| fact_order_item | Full | Delete and reload | order_item_id | Roll back batch |
-| fact_inventory_snapshot | Full | Replace latest snapshot | inventory_id | Roll back batch |
-| fact_stock_movement | Full | Delete and reload | movement_id | Roll back batch |
-| agg_monthly_product_demand | Full | Replace aggregate records | order_month, product_id | Roll back batch |
-| agg_monthly_order_sales | Full | Replace aggregate records | order_month | Roll back batch |
-| agg_monthly_product_movement | Full | Replace aggregate records | movement_month, product_id | Roll back batch |
-| agg_annual_stock_in | Full | Replace aggregate records | movement_year, product_id | Roll back batch |
+| dim_product | Full | Delete absent keys; update matched rows in place (Type 1); insert only new keys | product_id | Roll back batch |
+| dim_order | Full | Delete absent keys; update matched rows in place (Type 1); insert only new keys | order_id | Roll back batch |
+| fact_order_item | Full | Delete absent keys; update matched rows in place; insert only new keys | order_item_id | Roll back batch |
+| fact_inventory_snapshot | Full | Delete absent keys; update matched rows in place; insert only new keys | inventory_id | Roll back batch |
+| fact_stock_movement | Full | Delete absent keys; update matched rows in place; insert only new keys | movement_id | Roll back batch |
+| agg_monthly_product_demand | Full | Delete absent keys; update matched rows in place; insert only new keys | order_month, product_id | Roll back batch |
+| agg_monthly_order_sales | Full | Delete absent keys; update matched rows in place; insert only new keys | order_month | Roll back batch |
+| agg_monthly_product_movement | Full | Delete absent keys; update matched rows in place; insert only new keys | movement_month, product_id | Roll back batch |
+| agg_annual_stock_in | Full | Delete absent keys; update matched rows in place; insert only new keys | movement_year, product_id | Roll back batch |
 
-All approved transformed records are loaded into temporary staging tables before the existing target records are replaced.
+All approved transformed records are loaded into temporary staging tables before the target is reconciled. Existing keys are excluded from the INSERT statement; matched rows are updated in place, and only keys absent from the target are eligible for insertion.
 
 Match keys are used to identify new, updated, unchanged, and deleted records relative to the previous accepted snapshot.
 
@@ -382,6 +382,8 @@ Match keys are used to identify new, updated, unchanged, and deleted records rel
 | Condition | Handling Rule |
 | --- | --- |
 | New records | Include the new records in the approved snapshot and load them into the target tables. |
+| Existing records | Identify by the table's declared primary/composite key, update the matched row in place, and exclude it from INSERT. |
+| Unchanged business values | Keep the same business values while refreshing `batch_id` and `loaded_at` to the latest reconciled snapshot. |
 | Updated records | Replace previous values with the latest approved transformed values. |
 | Deleted records | Remove records that are no longer present in the complete approved snapshot. |
 | Inactive records | Preserve the product or order status provided by the Transformation Stage. |
@@ -398,13 +400,12 @@ The loading process follows the sequence below:
 1. Validate the approved Transformation Stage handover.
 2. Load the transformed datasets into temporary staging tables.
 3. Validate the staged records and their relationships.
-4. Delete existing dependent aggregate and fact records.
-5. Delete existing dimension records.
-6. Load dim_product and dim_order.
-7. Load the fact tables.
-8. Load the aggregate tables.
-9. Perform post-load validation and reconciliation.
-10. Commit the transaction and mark the batch as complete.
+4. Delete target keys absent from the complete snapshot, in reverse dependency order.
+5. Update matched dimension keys and insert only new dimension keys.
+6. Update matched fact keys and insert only new fact keys.
+7. Update matched aggregate keys and insert only new aggregate keys.
+8. Perform post-load validation and reconciliation against all staged business values.
+9. Commit the transaction and mark the batch as complete.
 
 Dimension tables must be loaded before dependent fact and aggregate tables to prevent foreign key violations.
 
@@ -424,7 +425,7 @@ Each successful batch is identified by a unique batch ID and manifest checksum r
 
 - A batch that has already been successfully loaded with the same checksum must be skipped.
 - A failed batch may be rerun using the same approved transformed files and a new load run ID.
-- Full snapshot replacement prevents duplicate records and inflated analytical totals.
+- Full snapshot reconciliation prevents duplicate records and inflated analytical totals while preserving the exact staged snapshot.
 - An older batch must not overwrite a newer successfully loaded batch.
 - A modified handover for an already successful batch requires a new approved correction batch ID.
 - If the database connection fails during commit, the committed-batch registry must be checked before retrying.
@@ -438,30 +439,30 @@ Pre-load validation ensures that the target database and approved transformed da
 | Check ID | Check Name | Target | Purpose | Validation Criteria | Severity |
 | --- | --- | --- | --- | --- | --- |
 | L-PRE-01 | Target Connection | PostgreSQL database | Ensure the target database is available | Database connection and SELECT 1 succeed within 10 seconds | Critical |
-| L-PRE-02 | Write Permissions | Loader account | Ensure authorized database access | Required SELECT, INSERT, DELETE, temporary table, and audit permissions are available | Critical |
+| L-PRE-02 | Write Permissions | Loader account | Ensure authorized database access | Required SELECT, INSERT, UPDATE, DELETE, temporary table, and audit permissions are available | Critical |
 | L-PRE-03 | Schema Match | All target tables and CSV files | Prevent incompatible column and data type errors | Required columns, keys, data types, and schema versions match the approved contract | Critical |
 | L-PRE-04 | Handover Status | Transformation metadata | Ensure only approved data is loaded | Handover status is APPROVED and batch lineage matches | Critical |
 | L-PRE-05 | Handover Completeness | Transformed CSV files | Prevent incomplete snapshot loading | All nine files are present, declared cumulative, and match their checksums | Critical |
 | L-PRE-06 | Input Record Count | CSV files and manifest | Detect missing or additional records | Actual record counts equal the approved transformation output counts | Critical |
 | L-PRE-07 | Available Storage | Handover staging, supplied target data/WAL paths, and local load-log filesystem | Prevent storage-related failures before connecting to the target | Require at least one existing target `--storage-check-path` and a positive `--minimum-free-bytes`; measure free bytes on every checked path; each must meet the same caller-supplied reserve. The check report records filesystem role, available bytes, required bytes, and result without storing absolute paths. | Critical — enforced; reserve value remains operator-owned |
-| L-PRE-08 | Duplicate Batch and Snapshot Order Check | Committed-batch registry | Prevent duplicate loads and stale full-snapshot replacement | An identical committed batch/checksum is skipped; changed content under an existing batch ID is rejected; a distinct snapshot must advance both the source `created_at` and Stage 2 transformation `created_at` watermarks. Legacy committed batches without those timestamps fail closed until reviewed and resolved. | Critical |
+| L-PRE-08 | Duplicate Batch and Snapshot Order Check | Committed-batch registry | Prevent duplicate loads and stale full-snapshot application | An identical committed batch/checksum is skipped; changed content under an existing batch ID is rejected; a distinct snapshot must advance both the source `created_at` and Stage 2 transformation `created_at` watermarks. Legacy committed batches without those timestamps fail closed until reviewed and resolved. | Critical |
 | L-PRE-09 | Key and Required Field Check | Staged datasets | Prevent duplicate keys and missing required values | Duplicate keys and required null values equal zero | Critical |
 | L-PRE-10 | Parent Record Check | Dimension, fact, and aggregate datasets | Prevent foreign key violations | All required foreign keys have corresponding dimension records | Critical |
-| L-PRE-11 | Unexpected Empty Dataset | Transformed datasets | Identify unusual data absence | Not implemented: a declared zero-row dataset is accepted without a warning or reviewer acknowledgment field. | Not implemented |
-| L-PRE-12 | Load Lock | PostgreSQL advisory lock | Prevent concurrent warehouse replacement | Exclusive loading lock is successfully acquired | Critical |
+| L-PRE-11 | Unexpected Empty Dataset | All nine cumulative transformed datasets | Prevent unexplained zero-row output from being silently accepted | Stage 2 records the exact zero-row output list, reviewer, and note in the manifest and acceptance record; Stage 3 recomputes the list from CSV counts and requires an exact match before connecting/loading. Missing, stale, or mismatched evidence fails closed. | Critical; implemented |
+| L-PRE-12 | Load Lock | PostgreSQL advisory lock | Prevent concurrent warehouse reconciliation | Exclusive loading lock is successfully acquired | Critical; implemented |
 
 ### 4.1 Pre-Load Validation Rules
 
 - All critical validation checks must pass before target records are modified.
 - If a critical check fails, the loading process must stop and the failure must be recorded.
 - Non-critical warnings require manual review before publication.
-- A valid zero-record dataset may be accepted if its absence is documented in the approved transformation handover.
+- A valid zero-record dataset may be accepted only after its absence has been reviewed and documented in the approved transformation handover. Stage 2 places zero-row final outputs in `empty_output_datasets_needing_review`; without an exact reviewer acknowledgment it returns `MANUAL REVIEW`, publishes no ready marker, and does not advance cumulative state. Stage 3 verifies that the manifest and acceptance record agree with the actual CSV row counts before connecting to PostgreSQL.
 - A missing file must be treated as a critical failure.
 - A previously successful batch with an identical manifest checksum must be skipped instead of loaded again.
-- A distinct batch whose source snapshot timestamp does not advance the latest committed full-snapshot watermark must be rejected before target replacement; a legacy committed row without a watermark blocks later replacement until an operator reviews the migration.
+- A distinct batch whose source snapshot timestamp does not advance the latest committed full-snapshot watermark must be rejected before target reconciliation; a legacy committed row without a watermark blocks later application until an operator reviews the migration.
 - L-PRE-07 fails closed when the caller omits target storage paths or a positive reserve, a path is unavailable/not a directory, free space cannot be measured, or any checked filesystem is below the reserve. The check is recorded in the private JSON attempt log and in `pipeline_audit.load_runs.validation_report` when the database connection is available. The deployment owner must supply an approved reserve; do not use the previously mentioned 20% proposal as an approved limit.
 
-Only batches that satisfy the implemented programmatic critical pre-load requirements, including L-PRE-07, may proceed. The code enforces only the explicit value supplied for that invocation; it does not establish that the value is adequate for production. The empty-dataset review requirement remains unimplemented.
+Only batches that satisfy the implemented programmatic critical pre-load requirements, including L-PRE-07 and L-PRE-11, may proceed. The code enforces only the explicit storage value supplied for that invocation; it does not establish that the reserve is adequate for production. Empty-dataset review confirms that the operator examined and documented the zero-row output; it does not assert that a particular table must contain records.
 
 ## 5. Post-Load Validation and Reconciliation
 
@@ -503,9 +504,7 @@ The following formulas are used to verify record completeness and consistency fo
     Target Count Before Load + Records Inserted - Records Deleted
     = Target Count After Load
 
-Inserted, updated, unchanged, and deleted records are logical classifications based on comparison with the previous accepted snapshot.
-
-Because the Load Stage uses full snapshot replacement, all accepted input records are physically inserted again, including records whose business values have not changed.
+Inserted, updated, unchanged, and deleted records are classified by comparing the complete staged snapshot with the prior target state. On each committed full snapshot, matched rows are updated in place (including the latest `batch_id` and `loaded_at`), only new keys are inserted, and target keys absent from the snapshot are deleted. This preserves the exact full-snapshot target while avoiding INSERT of existing keys.
 
 Only records rejected during the Load Stage are counted as load rejections. Records already excluded or rejected during the Transformation Stage must not be counted again.
 
@@ -536,7 +535,7 @@ If a non-critical warning occurs, the batch must be held for manual review befor
 
 No additional data cleaning or business transformation must be performed during the Load Stage. Identified issues must be reported to the appropriate stage for correction.
 
-**Actual Validation Results:** The loader's synthetic-only checks are described in the dated checkpoints above. On 2026-12-11, the PostgreSQL loader E2E verified timestamp-watermark migration, fail-closed legacy behavior, and newer-versus-older snapshot ordering with readback proving the newer warehouse state survived. The PostgreSQL Stage 1 E2E also passed the actual synthetic extraction output through Stage 2 and Stage 3 with all nine target counts reconciled. Those are historical E2E results; this 2026-12-13 storage/log remediation was unit-tested only and the database-creating E2E scripts were not rerun. These runs are not client-data loads or complete Stage 3 acceptance; the production reserve remains unapproved and zero-row acknowledgment is not implemented.
+**Actual Validation Results:** The current local unit suite passed 138 tests; `compileall` and `git diff --check` passed. On the current branch, both PostgreSQL E2E scripts passed using synthetic fixtures and unique disposable databases, and both verified cleanup. The Stage 1 E2E carried the extracted baseline through Stage 2 and Stage 3 and read back all nine target counts; the loader E2E also verified matched-key updates, new-only inserts, stale-key deletion, timestamp-watermark behavior, sanitized rejection audits, and rollback preservation. Earlier 2026-12-11 checks remain historical and are not substituted for the current-branch results. These runs are synthetic verification, not a substitute for actual source facts or team-role evidence.
 
 ## 6. Load Metadata and Log Specification
 
@@ -558,7 +557,7 @@ The tables below list the fields actually written by the loader; design-only fie
 | `pipeline_audit.load_table_log` | `table_name`, `records_received`, `records_loaded`, `records_rejected`, `records_unprocessed`, `records_rolled_back` | Per-table count reconciliation, including failure and rollback outcomes |
 | `pipeline_audit.load_table_log` | `records_inserted`, `records_updated`, `records_deleted`, `status` | Per-table change counts and outcome |
 | `pipeline_audit.committed_batches` | `batch_id`, `manifest_sha256`, `transformation_run_id`, `load_run_id`, `committed_at` | Idempotency guard and committed-batch lineage |
-| `pipeline_audit.committed_batches` | `source_snapshot_created_at`, `transformation_created_at` | Monotonic full-snapshot ordering watermark; old rows without a watermark block replacement until reviewed |
+| `pipeline_audit.committed_batches` | `source_snapshot_created_at`, `transformation_created_at` | Monotonic full-snapshot ordering watermark; old rows without a watermark block application until reviewed |
 
 `SMARTSTOCK_PIPELINE_CODE_VERSION` overrides automatic version detection; otherwise the loader records the repository commit and appends `-dirty` when the working tree is modified. If neither source is available, the value is `unknown`, which is not suitable as a production release identifier. Apply `db/warehouse_schema.sql` to migrate the audit tables before using the updated loader; the additive column migrations are idempotent.
 
@@ -631,7 +630,7 @@ Issues involving invalid business values or incompatible transformed data must b
 
 | Role | Read Access | Write Access | Delete Access |
 | --- | --- | --- | --- |
-| Pipeline Loader | Required target and audit records | Target records and load logs | Target replacement only |
+| Pipeline Loader | Required target and audit records | Target records and load logs | Target reconciliation only |
 | Project Developer | Authorized logs and rejected records | Authorized maintenance activities | No |
 | Database Administrator | Yes | Yes | Yes, subject to retention policies |
 | Data Quality Reviewer | Validation logs and rejected records | Manual review decisions | No |
@@ -818,7 +817,7 @@ The following table presents possible loading problems, their causes, potential 
 
 | Problem | Possible Cause | Impact | Proposed Mitigation |
 | --- | --- | --- | --- |
-| Duplicate Records After Rerun | The same batch is loaded multiple times without checking its previous execution status. | Duplicate records may result in inflated sales, inventory, and demand totals. | Check the committed-batch registry, enforce unique primary keys, and use transactional full snapshot replacement. |
+| Duplicate Records After Rerun | The same batch is loaded multiple times without checking its previous execution status. | Duplicate records may result in inflated sales, inventory, and demand totals. | Check the committed-batch registry, enforce unique primary keys, and use transactional full-snapshot reconciliation. |
 | Foreign Key Violation | Fact or aggregate records are loaded before their corresponding dimension records, or required dimension records are missing. | Loading may fail or produce invalid analytical relationships. | Validate foreign keys before loading and load dimension tables before dependent fact and aggregate tables. |
 | Partial Data Load | Database interruption or application failure occurs before all tables are successfully loaded. | The target database may contain incomplete or inconsistent records. | Perform all target changes within one database transaction and roll back the entire batch when a failure occurs. |
 | Schema Mismatch | The transformed dataset contains unexpected columns, missing fields, or incompatible data types. | Loading may fail or result in inaccurate target values. | Validate the input schema and approved data contract before loading. Reject incompatible datasets. |

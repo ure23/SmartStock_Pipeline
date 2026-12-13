@@ -1,6 +1,6 @@
 # SmartStock ETL Pipeline — Stages 1–3
 
-This repository implements the SmartStock extraction, transformation, and PostgreSQL warehouse-load stages, with separate documentation and commands for each. Stage 1 validates and exports a five-table source snapshot (daily content-hash deltas after the baseline); Stage 2 profiles and transforms only approved Stage 1 handovers into nine cumulative analytical datasets; Stage 3 validates and transactionally replaces the dedicated PostgreSQL warehouse snapshot. Stage 1 runs daily at 02:00 Asia/Manila. Stage 2 remains manually invoked; Stage 3 is manually run once for each complete Stage 2 package marked `APPROVED`. This repository does not claim client-data or production acceptance.
+This repository implements the SmartStock extraction, transformation, and PostgreSQL warehouse-load stages, with separate documentation and commands for each. Stage 1 validates and exports a five-table source snapshot (daily content-hash deltas after the baseline); Stage 2 profiles and transforms only approved Stage 1 handovers into nine cumulative analytical datasets; Stage 3 validates and transactionally reconciles the dedicated PostgreSQL warehouse to each complete approved snapshot. Stage 1 runs daily at 02:00 Asia/Manila. Stage 2 remains manually invoked; Stage 3 is manually run once for each complete Stage 2 package marked `APPROVED`. This repository does not claim client-data or production acceptance.
 
 ## PostgreSQL connection setup
 
@@ -112,6 +112,8 @@ python -m smartstock_pipeline.run_pipeline --output-dir /secure/path/snapshot-YY
 
 The destination must be new. The runner creates a private sibling staging directory, exports all five CSVs, validates CSV contracts/relationships plus the live PostgreSQL schema and aggregate source counts, then atomically renames the complete directory into place. If extraction, validation, or logging fails, it removes the staged batch and publishes no partial output. This command is useful for a full snapshot, but does not update incremental hash state.
 
+An empty source table is allowed unless the applicable source contract explicitly requires rows. For such a contract, repeat `--require-rows <table>` (using a canonical source-table name); the run fails validation and publishes no batch when that table returns zero records. No table is marked non-empty by default.
+
 The content-hash incremental method prevents unchanged rows from being re-exported while retaining full source-table scans for correctness. `full_snapshot` on the legacy exporters and the manual runner is not a verified incremental watermark or proof of completeness against an external source.
 
 ## Approved workbook mapping and export
@@ -147,6 +149,20 @@ python -m smartstock_pipeline.transform \
   --output-dir /secure/path/new-stage2-run \
   --config /secure/path/approved-transform-config.json \
   --state-dir /secure/path/stage2-reference-state --log-dir /secure/path/transformation-logs
+```
+
+If the run reports `MANUAL REVIEW` because V-12 failed, inspect `profile_report.json` and `empty_output_datasets_needing_review`. A zero-row final dataset must be reviewed before the package can be handed to Stage 3. Re-run the same input to a **new** output directory and acknowledge every exact empty output name, reviewer, and short non-sensitive reason; this acknowledgment does not override other review warnings, and no specific table is assumed to require rows:
+
+```sh
+python -m smartstock_pipeline.transform \
+  --input-dir /secure/path/approved-stage1-batch \
+  --output-dir /secure/path/reviewed-stage2-run \
+  --config /secure/path/approved-transform-config.json \
+  --state-dir /secure/path/stage2-reference-state --log-dir /secure/path/transformation-logs \
+  --acknowledge-empty-dataset fact_inventory_snapshot \
+  --acknowledge-empty-dataset fact_stock_movement \
+  --empty-dataset-reviewer "Reviewer Name" \
+  --empty-dataset-review-note "Reviewed the listed zero-row outputs against this batch."
 ```
 
 Before transformation, Stage 2 writes a restricted `profile_report.json` for each table with per-column null/format metrics and rule-linked affected counts and percentages, without source cell values. Outputs also include nine loader-contract CSVs, a validation report, quarantine/exclusion audit, manifest/checksums, and acceptance metadata. A separate per-run subdirectory under `--log-dir` contains run metadata, structured events, the validation report, and output information; failed attempts are recorded there without publishing a ready marker or advancing approved reference state. Both the log root and each run directory must be owner-only. A ready marker and reference-state advancement are written only for an approved result. The module has synthetic unit/package tests; this documentation does not claim a client-data run or business approval. Automated log-retention cleanup is not implemented; the deployment owner must choose the approved log path and retention process.
@@ -187,9 +203,10 @@ dataset entries. Each entry declares `file`, ordered `columns`, `record_count`,
 and SHA-256 `sha256`; paths must remain within the package. CSV headers, row
 counts, checksums, primary keys, required values, foreign keys, numeric/domain
 constraints, and post-load values/counts are checked. The loader uses PostgreSQL
-COPY into temporary tables, a transaction-scoped advisory lock, and a single
-transaction for snapshot replacement. Any failure rolls back the prior target
-snapshot. Incremental-only Stage 2 packages are refused.
+COPY into temporary tables, a transaction-scoped advisory lock, and one
+transaction to reconcile target keys to the complete snapshot: missing keys are
+deleted, matched keys are updated in place, and only new keys are inserted. Any
+failure rolls back to the prior target snapshot. Incremental-only Stage 2 packages are refused.
 
 Run the isolated synthetic PostgreSQL integration check with:
 
@@ -231,8 +248,16 @@ database. All fixture rows are synthetic. The test
 checks a five-table baseline, unchanged and changed deltas, deletion tombstones,
 contract headers, private output permissions, changed deltas held for review, review blocking and approval/rejection state transitions, retry after schema repair, failed-schema non-publication and watermark stability, run metadata, and handover-marker recovery. It does not read or export client rows.
 
+## Pipeline snapshot dashboard
+
+Open [SmartStock Pipeline Snapshot Dashboard](<Documentation/Pipeline Dashboard/SmartStock-Pipeline-Dashboard.html>) in a modern browser. Its **Load snapshot** view reads the nine Stage 2 CSVs from one output package into the current browser tab, checks their file names, headers, and row shapes, and displays the actual loaded records and derived summaries. Optional `manifest.json`, `acceptance.json`, and `handover_ready.json` files let it check handover metadata and SHA-256 values where supported.
+
+This standalone viewer is separate from SmartStock Capstone and does not call an API, save files, or write to PostgreSQL. It does not execute Stage 3; use the documented Stage 3 CLI workflow to load an approved complete handover into the Pipeline warehouse.
+
+For the included synthetic fixtures, run one sample stage at a time with `bash ./RUN_STAGE.sh stage1-success`, `bash ./RUN_STAGE.sh stage2-transform`, or `bash ./RUN_STAGE.sh stage3-preflight`. See [`RUN_STAGES.md`](RUN_STAGES.md) for the expected-failure case and Windows/WSL setup. Generated runs stay under `sample_datasets/run_outputs/`, which is ignored by Git.
+
 ## BAT405 review presentation
 
 Open [Presentation/BAT405-Pipeline-Review.html](Documentation/Presentation/BAT405-Pipeline-Review.html) for a nine-slide walkthrough of the source-to-warehouse flow, declared warehouse relationships, verified synthetic tests, and remaining acceptance gates. Use the arrow keys or on-screen controls to navigate. The deck reports synthetic verification only; it does not claim client-data correctness, production operation, team approval, or formal acceptance.
 
-See [BAT405 Issue-to-Artifact Traceability](Documentation/Traceability/BAT405-Issue-Traceability.md) for the issue-to-file/commit/test evidence map. GitHub issue bodies #1–#28 now include retrospective acceptance criteria and crosswalk links; all remain closed, and original commit chronology is unchanged.
+See [BAT405 Issue-to-Artifact Traceability](Documentation/Traceability/BAT405-Issue-Traceability.md) for the issue-to-file/commit/test evidence map and [BAT405 Rubric Assessment](Documentation/Traceability/BAT405-Rubric-Assessment.md) for the four-PDF criterion scores, evidence, and unresolved external gates. GitHub issue bodies #1–#28 include retrospective acceptance criteria and crosswalk links; all remain closed, and original commit chronology is unchanged.

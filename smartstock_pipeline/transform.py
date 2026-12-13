@@ -39,7 +39,12 @@ OUTPUT_HEADERS = {
     "agg_monthly_product_movement": ("movement_month", "product_id", "quantity_in", "quantity_out"),
     "agg_annual_stock_in": ("movement_year", "product_id", "quantity_in"),
 }
-RULE_VERSION = "stage2-v3"
+OUTPUT_KEY_FIELDS = {
+    "agg_monthly_product_demand": ("order_month", "product_id"),
+    "agg_monthly_product_movement": ("movement_month", "product_id"),
+    "agg_annual_stock_in": ("movement_year", "product_id"),
+}
+RULE_VERSION = "stage2-v5"
 DEFAULT_FAST_MOVING_MIN_MONTHLY_QUANTITY = 10
 DEFAULT_REJECTION_THRESHOLD = 0.01
 
@@ -480,8 +485,12 @@ def _transform(state: dict[str, dict[str, dict[str, str]]], config: dict[str, An
 def _profile(state: Mapping[str, Mapping[str, Mapping[str, str]]], config: Mapping[str, Any],
              reference_state: Mapping[str, Mapping[str, Mapping[str, str]]] | None = None) -> dict[str, Any]:
     """Create value-free batch metrics/findings, resolving links against approved state."""
-    report: dict[str, Any] = {"tables": {}, "findings": []}
     rows_by_table = {table: list(state[table].values()) for table in CONTRACTS}
+    report: dict[str, Any] = {
+        "tables": {},
+        "findings": [],
+        "empty_tables_needing_review": sorted(table for table, rows in rows_by_table.items() if not rows),
+    }
     for table, contract in CONTRACTS.items():
         records = rows_by_table[table]
         fields: dict[str, Any] = {}
@@ -600,6 +609,26 @@ def _profile(state: Mapping[str, Mapping[str, Mapping[str, str]]], config: Mappi
     return report
 
 
+def _eligible_unique_rows(
+    rows: Sequence[dict[str, Any]], key_fields: Sequence[str],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Exclude every copy of a duplicate key; never pick a survivor."""
+    key_counts = Counter(tuple(row[field] for field in key_fields) for row in rows)
+    duplicate_keys = {key for key, count in key_counts.items() if count > 1}
+    eligible = [
+        row for row in rows
+        if tuple(row[field] for field in key_fields) not in duplicate_keys
+    ]
+    duplicate_details = [
+        {
+            "record_key": dict(zip(key_fields, key)),
+            "occurrences": key_counts[key],
+        }
+        for key in sorted(duplicate_keys, key=repr)
+    ]
+    return eligible, duplicate_details
+
+
 def _validate_outputs(outputs: Mapping[str, list[dict[str, Any]]], stats: dict[str, Any]) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
 
@@ -607,15 +636,10 @@ def _validate_outputs(outputs: Mapping[str, list[dict[str, Any]]], stats: dict[s
         checks.append({"check_id": check_id, "result": "PASS" if passed else "FAIL",
                        "affected_count": count, "severity": severity, **details})
 
-    key_fields = {
-        "agg_monthly_product_demand": ("order_month", "product_id"),
-        "agg_monthly_product_movement": ("movement_month", "product_id"),
-        "agg_annual_stock_in": ("movement_year", "product_id"),
-    }
     nullable = {"category", "reorder_level", "updated_at", "customer_id", "reported_total_amount",
                 "last_updated", "reference_id", "movement_class"}
     for name, rows in outputs.items():
-        fields = key_fields.get(name, (OUTPUT_HEADERS[name][0],))
+        fields = OUTPUT_KEY_FIELDS.get(name, (OUTPUT_HEADERS[name][0],))
         keys = [tuple(row[field] for field in fields) for row in rows]
         duplicates = len(keys) - len(set(keys))
         add("V-02:" + name, duplicates == 0, duplicates)
@@ -809,9 +833,49 @@ def _append_run_event(path: Path, event: Mapping[str, Any]) -> None:
         raise
 
 
+def _empty_dataset_review(
+    empty_datasets: Sequence[str], acknowledged: Sequence[str] | None,
+    reviewer: str | None, note: str | None,
+) -> dict[str, Any]:
+    """Require a named human review for every zero-row Stage 3 output dataset."""
+    empty = sorted(empty_datasets)
+    acknowledged_list = list(acknowledged or [])
+    acknowledged_set = set(acknowledged_list)
+    reviewer_text = reviewer.strip() if isinstance(reviewer, str) else ""
+    note_text = note.strip() if isinstance(note, str) else ""
+    invalid_names = sorted(acknowledged_set - set(OUTPUT_HEADERS))
+    duplicated_names = len(acknowledged_list) != len(acknowledged_set)
+    valid_text = (
+        len(reviewer_text) <= 100 and len(note_text) <= 500
+        and all(char.isprintable() for char in reviewer_text + note_text)
+    )
+    valid_review_metadata = bool(reviewer_text) and bool(note_text) and valid_text
+    if not empty and not acknowledged_list and not reviewer_text and not note_text:
+        return {
+            "status": "NOT_REQUIRED", "empty_datasets": [], "reviewer": None,
+            "review_note": None,
+        }
+    reviewed = (
+        bool(empty) and acknowledged_set == set(empty) and not invalid_names
+        and not duplicated_names and valid_review_metadata
+    )
+    return {
+        "status": "REVIEWED" if reviewed else "REVIEW_REQUIRED",
+        "empty_datasets": empty,
+        "acknowledged_empty_datasets": sorted(acknowledged_set),
+        "reviewer": reviewer_text if valid_review_metadata else None,
+        "review_note": note_text if valid_review_metadata else None,
+        "invalid_dataset_names": invalid_names,
+        "duplicate_acknowledgments": duplicated_names,
+    }
+
+
 def _execute_transformation(input_dir: str | Path, output_dir: str | Path, config_path: str | Path,
                             state_dir: str | Path, *, run_id: str, started: datetime,
-                            log_directory: Path, run_context: dict[str, Any]) -> dict[str, Any]:
+                            log_directory: Path, run_context: dict[str, Any],
+                            acknowledge_empty_datasets: Sequence[str] | None = None,
+                            empty_dataset_reviewer: str | None = None,
+                            empty_dataset_review_note: str | None = None) -> dict[str, Any]:
     source = Path(input_dir).expanduser().absolute()
     destination = Path(output_dir).expanduser().absolute()
     state_root = _secure_dir(Path(state_dir).expanduser().absolute(), allow_create=True)
@@ -854,7 +918,49 @@ def _execute_transformation(input_dir: str | Path, output_dir: str | Path, confi
     )
     stats["rejection_threshold"] = config["rejection_threshold"]
     stats["quarantine_audit"] = quarantine
-    checks = _validate_outputs(outputs, stats)
+    original_outputs = {name: list(rows) for name, rows in outputs.items()}
+    original_checks = _validate_outputs(original_outputs, stats)
+    duplicate_output_details: dict[str, list[dict[str, Any]]] = {}
+    review_outputs: dict[str, list[dict[str, Any]]] = {}
+    for name, rows in original_outputs.items():
+        key_fields = OUTPUT_KEY_FIELDS.get(name, (OUTPUT_HEADERS[name][0],))
+        eligible_rows, duplicate_details = _eligible_unique_rows(rows, key_fields)
+        review_outputs[name] = eligible_rows
+        if duplicate_details:
+            duplicate_output_details[name] = duplicate_details
+    if duplicate_output_details:
+        # Keep the rejected review package duplicate-free, while retaining the
+        # original critical V-02 failure so no partial result can be handed off.
+        outputs = review_outputs
+        checks = _validate_outputs(outputs, stats)
+        for name, duplicate_details in duplicate_output_details.items():
+            check_id = "V-02:" + name
+            original = next(item for item in original_checks if item["check_id"] == check_id)
+            current = next(item for item in checks if item["check_id"] == check_id)
+            current.update(original)
+            current["eligible_record_count"] = len(outputs[name])
+            current["duplicate_keys"] = duplicate_details
+            current["detail"] = "All records for duplicated keys were excluded from this rejected review output; no winner was selected."
+    else:
+        outputs = original_outputs
+        checks = original_checks
+    empty_output_datasets = sorted(name for name, rows in outputs.items() if not rows)
+    empty_review = _empty_dataset_review(
+        empty_output_datasets, acknowledge_empty_datasets,
+        empty_dataset_reviewer, empty_dataset_review_note,
+    )
+    empty_review_passed = empty_review["status"] in {"NOT_REQUIRED", "REVIEWED"}
+    checks.append({
+        "check_id": "V-12", "result": "PASS" if empty_review_passed else "FAIL",
+        "severity": "REVIEW", "affected_count": len(empty_output_datasets),
+        "empty_datasets": empty_output_datasets,
+        "review_status": empty_review["status"],
+        "reviewer": empty_review.get("reviewer"),
+    })
+    profile["empty_output_datasets_needing_review"] = empty_output_datasets
+    profile["empty_dataset_review"] = empty_review
+    run_context["empty_output_datasets_needing_review"] = empty_output_datasets
+    run_context["empty_dataset_review"] = empty_review
     accepted_ids = {
         "products_materials": {str(row["product_id"]) for row in outputs["dim_product"]},
         "inventory": {str(row["inventory_id"]) for row in outputs["fact_inventory_snapshot"]},
@@ -905,6 +1011,8 @@ def _execute_transformation(input_dir: str | Path, output_dir: str | Path, confi
     warnings = []
     if reject_rate > config["rejection_threshold"]:
         warnings.append("V-10 rejection rate exceeds configured threshold")
+    if not empty_review_passed:
+        warnings.append("V-12 empty output datasets require explicit reviewer acknowledgment")
     if critical_fail:
         status = "REJECTED"
     elif warnings or review:
@@ -956,6 +1064,7 @@ def _execute_transformation(input_dir: str | Path, output_dir: str | Path, confi
             "sha256": hashlib.sha256(exclusion_path.read_bytes()).hexdigest(), "columns": []}
         validation = {"status": "FAIL" if critical_fail else "WARNING" if warnings or review else "PASS",
                       "checks": checks, "warnings": warnings,
+                      "empty_dataset_review": empty_review,
                       "failure_reasons": ([{"code": error_code, "message": error_message}]
                                           if error_code else []),
                       "rejection_rate": reject_rate,
@@ -994,6 +1103,8 @@ def _execute_transformation(input_dir: str | Path, output_dir: str | Path, confi
             "transformation_version": RULE_VERSION, "configuration_sha256": config_hash,
             "input_row_counts": input_counts, "deletion_row_counts": deletion_counts,
             "batch_rejected_rows": stats["batch_rejected_rows"],
+            "empty_output_datasets_needing_review": empty_output_datasets,
+            "empty_dataset_review": empty_review,
             "rejection_threshold": config["rejection_threshold"],
             "fast_moving_min_monthly_quantity": config["fast_moving_min_monthly_quantity"],
             "log_directory": str(log_directory), "event_log": str(log_directory / "events.jsonl"),
@@ -1008,7 +1119,9 @@ def _execute_transformation(input_dir: str | Path, output_dir: str | Path, confi
                       "validation_status": validation["status"], "manifest_sha256": manifest_digest,
                       "recorded_at": ended.isoformat(),
                       "rejection_rate": reject_rate, "rejection_threshold": config["rejection_threshold"],
-                      "warnings": warnings}
+                      "warnings": warnings,
+                      "empty_output_datasets_needing_review": empty_output_datasets,
+                      "empty_dataset_review": empty_review}
         p = stage / "acceptance.json"; p.write_text(json.dumps(acceptance, sort_keys=True, indent=2) + "\n", encoding="utf-8"); os.chmod(p, 0o600)
         log_manifest = {**run_record, "output_directory": str(destination),
                         "validation_report_file": str(log_directory / "validation_report.json"),
@@ -1051,7 +1164,10 @@ def _execute_transformation(input_dir: str | Path, output_dir: str | Path, confi
 
 
 def run_transformation(input_dir: str | Path, output_dir: str | Path, config_path: str | Path,
-                       state_dir: str | Path, *, log_dir: str | Path) -> dict[str, Any]:
+                       state_dir: str | Path, *, log_dir: str | Path,
+                       acknowledge_empty_datasets: Sequence[str] | None = None,
+                       empty_dataset_reviewer: str | None = None,
+                       empty_dataset_review_note: str | None = None) -> dict[str, Any]:
     started = datetime.now(timezone.utc)
     run_id = "TRF-" + str(uuid.uuid4())
     log_root = _secure_dir(Path(log_dir).expanduser().absolute(), allow_create=True)
@@ -1065,7 +1181,10 @@ def run_transformation(input_dir: str | Path, output_dir: str | Path, config_pat
     try:
         return _execute_transformation(input_dir, output_dir, config_path, state_dir,
                                        run_id=run_id, started=started, log_directory=run_directory,
-                                       run_context=context)
+                                       run_context=context,
+                                       acknowledge_empty_datasets=acknowledge_empty_datasets,
+                                       empty_dataset_reviewer=empty_dataset_reviewer,
+                                       empty_dataset_review_note=empty_dataset_review_note)
     except Exception as exc:
         ended = datetime.now(timezone.utc)
         failure_reason = (str(exc)[:500] if isinstance(exc, TransformationError)
@@ -1098,6 +1217,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", required=True, help="Owner-only JSON with approved business mappings and thresholds")
     parser.add_argument("--state-dir", required=True, help="Owner-only directory for cumulative Stage 2 reference state")
     parser.add_argument("--log-dir", required=True, help="Owner-only directory for per-run transformation logs")
+    parser.add_argument("--acknowledge-empty-dataset", action="append", choices=sorted(OUTPUT_HEADERS),
+                        help="Explicitly acknowledge a zero-row output dataset after reviewing its profile; repeat as needed")
+    parser.add_argument("--empty-dataset-reviewer", help="Name of the reviewer acknowledging empty outputs")
+    parser.add_argument("--empty-dataset-review-note", help="Short reason for accepting the reviewed empty outputs")
     return parser
 
 
@@ -1105,7 +1228,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         result = run_transformation(args.input_dir, args.output_dir, args.config, args.state_dir,
-                                    log_dir=args.log_dir)
+                                    log_dir=args.log_dir,
+                                    acknowledge_empty_datasets=args.acknowledge_empty_dataset,
+                                    empty_dataset_reviewer=args.empty_dataset_reviewer,
+                                    empty_dataset_review_note=args.empty_dataset_review_note)
     except Exception as exc:
         print(f"Transformation failed: {type(exc).__name__}; details suppressed", file=sys.stderr)
         return 1
